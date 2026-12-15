@@ -82,7 +82,7 @@ export default function App() {
 
   useEffect(() => {
     load().catch(showError);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // load once on mount (stable zustand actions)
   }, []);
 
   // Flush any pending debounced saves (for the board being left).
@@ -416,7 +416,11 @@ export default function App() {
         <SettingsModal
           open={settingsOpen}
           onClose={() => setSettingsOpen(false)}
-          onSaved={() => setError("")}
+          onSaved={(r) =>
+            r.restart_error
+              ? setError(`Settings saved, but restarting the AI server failed: ${r.restart_error}`)
+              : setError("")
+          }
         />
       </main>
       <aside className={`border-l transition-all ${drawerOpen ? "w-80" : "w-8"} p-2`}>

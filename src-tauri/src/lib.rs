@@ -52,11 +52,11 @@ fn restart_sidecar(app: &AppHandle, settings: &settings::Settings) -> Result<(),
             emit_status(app, state_name, port, Some(e.clone()));
             if app.try_state::<SharedSidecar>().is_none() {
                 app.manage(Arc::new(Mutex::new(llm_sidecar::placeholder(port, token))) as SharedSidecar);
-            } else if let Some(state) = app.try_state::<SharedSidecar>() {
-                if let Ok(mut g) = state.lock() {
-                    g.port = port;
-                    g.token = token;
-                }
+            } else if let Some(state) = app.try_state::<SharedSidecar>()
+                && let Ok(mut g) = state.lock()
+            {
+                g.port = port;
+                g.token = token;
             }
             Err(e)
         }
@@ -93,17 +93,21 @@ fn get_settings(app: AppHandle) -> Result<settings::Settings, String> {
     Ok(settings::load(&app_data(&app)?))
 }
 
+#[derive(Serialize)]
+struct SaveSettingsResult {
+    settings: settings::Settings,
+    /// Set when the new settings were persisted but the sidecar restart
+    /// failed (details also shown in the status pill).
+    restart_error: Option<String>,
+}
+
 #[tauri::command]
-fn save_settings(app: AppHandle, settings: settings::Settings) -> Result<settings::Settings, String> {
+fn save_settings(app: AppHandle, settings: settings::Settings) -> Result<SaveSettingsResult, String> {
     let settings = settings.clamped();
     let dir = app_data(&app)?;
     settings::save(&dir, &settings)?;
-    // Apply immediately by restarting the sidecar; surface restart
-    // failures in the status pill rather than failing the save.
-    if let Err(e) = restart_sidecar(&app, &settings) {
-        eprintln!("whiteboard: sidecar restart after settings save failed: {e}");
-    }
-    Ok(settings)
+    let restart_error = restart_sidecar(&app, &settings).err();
+    Ok(SaveSettingsResult { settings, restart_error })
 }
 
 #[tauri::command]
@@ -171,12 +175,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application");
     app.run(|handle, event| {
-        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
-            if let Some(state) = handle.try_state::<SharedSidecar>() {
-                if let Ok(sc) = state.lock() {
-                    sc.kill_child();
-                }
-            }
+        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit)
+            && let Some(state) = handle.try_state::<SharedSidecar>()
+            && let Ok(sc) = state.lock()
+        {
+            sc.kill_child();
         }
     });
 }

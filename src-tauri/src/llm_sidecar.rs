@@ -2,7 +2,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::settings::Settings;
@@ -16,7 +16,8 @@ pub struct LlmStatus {
 }
 
 pub struct Sidecar {
-    pub child: Mutex<Option<Child>>,
+    /// Arc so the watchdog thread can observe child exit/replacement.
+    pub child: Arc<Mutex<Option<Child>>>,
     pub port: u16,
     pub token: String,
 }
@@ -29,11 +30,11 @@ impl Drop for Sidecar {
 
 impl Sidecar {
     pub fn kill_child(&self) {
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -77,11 +78,11 @@ fn exe_candidates(app: &AppHandle) -> Vec<std::path::PathBuf> {
         dirs.push(dir.join("binaries"));
         dirs.push(dir.clone());
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            dirs.push(dir.join("binaries"));
-            dirs.push(dir.to_path_buf());
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        dirs.push(dir.join("binaries"));
+        dirs.push(dir.to_path_buf());
     }
     let mut out = Vec::new();
     for d in dirs {
@@ -107,16 +108,47 @@ pub fn spawn(app: AppHandle, port: u16, token: String, model: std::path::PathBuf
     })?;
     let exe_dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let mut cmd = Command::new(&exe);
-    cmd.args(["--host", "127.0.0.1", "--port", &port.to_string(), "--api-key", &token, "-m", &model.to_string_lossy(), "-c", &settings.ctx.to_string(), "--parallel", "1", "--jinja", "-ngl", &settings.ngl.to_string()]);
+    cmd.args(["--host", "127.0.0.1", "--port", &port.to_string(), "--api-key", &token, "-m", &model.to_string_lossy(), "-c", &settings.ctx.to_string(), "--parallel", "1", "--jinja", "--metrics", "-ngl", &settings.ngl.to_string()]);
     if settings.threads > 0 {
         cmd.args(["--threads", &settings.threads.to_string()]);
     }
     if !exe_dir.as_os_str().is_empty() {
-        cmd.current_dir(&exe_dir);
+        // llama.cpp scans the CURRENT directory for ggml backend DLLs, so
+        // run from whichever dir actually contains them: beside the exe
+        // (dev), or resources/ (NSIS/MSI installs put DLLs there while
+        // the stub exe sits at the install root).
+        let has_dlls = |d: &std::path::Path| d.join("ggml.dll").is_file();
+        let mut dll_dir = exe_dir.clone();
+        if !has_dlls(&dll_dir) {
+            let mut options = vec![exe_dir.join("resources")];
+            if let Ok(rd) = app.path().resource_dir() {
+                options.push(rd.clone());
+                options.push(rd.join("resources"));
+                options.push(rd.join("binaries"));
+            }
+            options.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries"));
+            if let Some(found) = options.iter().find(|d| has_dlls(d)) {
+                dll_dir = found.clone();
+            }
+        }
+        cmd.current_dir(&dll_dir);
         let path = std::env::var_os("PATH").unwrap_or_default();
-        // exe_dir first (bundled layout), then the project binaries dir
-        // (dev layout where the stripped exe sits apart from its DLLs).
-        let mut paths = vec![exe_dir.clone(), std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries")];
+        // PATH must cover every layout where the backend DLLs may live:
+        // beside the exe (dev binaries/), in a resources/ subdir (NSIS/MSI
+        // installs put DLLs there while the stub exe is at the root), and
+        // Tauri's resource dir. The stub loads llama-server-impl.dll via
+        // the normal DLL search, and ggml scans the impl's directory.
+        let mut paths = vec![
+            exe_dir.clone(),
+            dll_dir.clone(),
+            exe_dir.join("resources"),
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries"),
+        ];
+        if let Ok(rd) = app.path().resource_dir() {
+            paths.push(rd.clone());
+            paths.push(rd.join("resources"));
+            paths.push(rd.join("binaries"));
+        }
         paths.extend(std::env::split_paths(&path));
         if let Ok(joined) = std::env::join_paths(paths) {
             cmd.env("PATH", joined);
@@ -138,29 +170,144 @@ pub fn spawn(app: AppHandle, port: u16, token: String, model: std::path::PathBuf
     }
     cmd.stdin(std::process::Stdio::null());
     let child = cmd.spawn().map_err(|e| format!("failed to start llama-server: {e}"))?;
-    let sc = Sidecar { child: Mutex::new(Some(child)), port, token };
+    let sc = Sidecar { child: Arc::new(Mutex::new(Some(child))), port, token: token.clone() };
     let app2 = app.clone();
-    std::thread::spawn(move || {
-        for _ in 0..120 {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            if let Ok(resp) = reqwest::blocking::get(format!("http://127.0.0.1:{port}/health")) {
-                if resp.status().is_success() {
-                    let _ = app2.emit("llm:status", LlmStatus { state: "ready".into(), port, tokens_per_sec: None, message: None });
-                    return;
-                }
-            }
-            let _ = app2.emit("llm:status", LlmStatus { state: "loading".into(), port, tokens_per_sec: None, message: None });
-        }
-        let _ = app2.emit("llm:status", LlmStatus { state: "error".into(), port, tokens_per_sec: None, message: Some("llama-server did not become healthy within 120s".into()) });
-    });
+    let child_ref = sc.child.clone();
+    std::thread::spawn(move || watchdog(app2, child_ref, port, token));
     let _ = app.emit("llm:status", LlmStatus { state: "loading".into(), port, tokens_per_sec: None, message: None });
     Ok(sc)
 }
 
+/// Parse `llamacpp:predicted_tokens_seconds` gauge from /metrics output.
+pub fn parse_predicted_tokens_seconds(metrics: &str) -> Option<f64> {
+    metrics.lines().find_map(|l| {
+        let v = l.strip_prefix("llamacpp:predicted_tokens_seconds ")?;
+        v.trim().parse::<f64>().ok().filter(|n| *n > 0.0)
+    })
+}
+
+enum ChildState {
+    Alive,
+    Exited(Option<i32>),
+    Gone,
+}
+
+fn child_state(child: &Arc<Mutex<Option<Child>>>) -> ChildState {
+    let mut guard = match child.lock() {
+        Ok(g) => g,
+        Err(_) => return ChildState::Gone,
+    };
+    match guard.as_mut() {
+        None => ChildState::Gone,
+        Some(ch) => match ch.try_wait() {
+            Ok(Some(status)) => ChildState::Exited(status.code()),
+            Ok(None) => ChildState::Alive,
+            Err(_) => ChildState::Gone,
+        },
+    }
+}
+
+/// Polls health until ready (emitting loading/ready), then keeps watching:
+/// reports generation tok/s from /metrics and errors if the child exits or
+/// stops responding. Exits silently when the child slot is cleared
+/// (kill/restart replaced this sidecar).
+fn watchdog(app: AppHandle, child: Arc<Mutex<Option<Child>>>, port: u16, token: String) {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap_or_else(|_| reqwest::blocking::Client::new());
+    let mut ready = false;
+    let mut waited_secs = 0u32;
+    let mut health_fails = 0u32;
+    let mut last_tps: Option<f64> = None;
+    loop {
+        match child_state(&child) {
+            ChildState::Gone => return,
+            ChildState::Exited(code) => {
+                emit_status(&app, "error", port, Some(format!("llama-server exited unexpectedly (code {})", code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into()))));
+                return;
+            }
+            ChildState::Alive => {}
+        }
+        if !ready {
+            waited_secs += 1;
+            let healthy = client
+                .get(format!("http://127.0.0.1:{port}/health"))
+                .timeout(std::time::Duration::from_secs(2))
+                .send()
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
+            if healthy {
+                ready = true;
+                let _ = app.emit("llm:status", LlmStatus { state: "ready".into(), port, tokens_per_sec: last_tps, message: None });
+            } else if waited_secs >= 120 {
+                emit_status(&app, "error", port, Some("llama-server did not become healthy within 120s".into()));
+                return;
+            } else {
+                let _ = app.emit("llm:status", LlmStatus { state: "loading".into(), port, tokens_per_sec: None, message: None });
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            continue;
+        }
+        // Ready: poll metrics every 5s for tok/s and responsiveness.
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        match client
+            .get(format!("http://127.0.0.1:{port}/metrics"))
+            .bearer_auth(&token)
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+        {
+            Ok(resp) if resp.status().is_success() => {
+                health_fails = 0;
+                if let Ok(text) = resp.text()
+                    && let Some(tps) = parse_predicted_tokens_seconds(&text)
+                {
+                    last_tps = Some(tps);
+                }
+                let _ = app.emit("llm:status", LlmStatus { state: "ready".into(), port, tokens_per_sec: last_tps, message: None });
+            }
+            _ => {
+                health_fails += 1;
+                if health_fails >= 3 {
+                    emit_status(&app, "error", port, Some("llama-server stopped responding".into()));
+                    return;
+                }
+            }
+        }
+    }
+}
+
 pub fn placeholder(port: u16, token: String) -> Sidecar {
-    Sidecar { child: Mutex::new(None), port, token }
+    Sidecar { child: Arc::new(Mutex::new(None)), port, token }
 }
 
 pub fn emit_status(app: &AppHandle, state: &str, port: u16, message: Option<String>) {
     let _ = app.emit("llm:status", LlmStatus { state: state.to_string(), port, tokens_per_sec: None, message });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_is_64hex_and_unique() {
+        let a = random_token();
+        let b = random_token();
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn free_port_nonzero() {
+        assert_ne!(free_port(), 0);
+    }
+
+    #[test]
+    fn parses_predicted_tokens_seconds() {
+        let metrics = "# HELP llamacpp:predicted_tokens_seconds Average generation throughput in tokens/s\nllamacpp:predicted_tokens_seconds 42.5\nllamacpp:prompt_tokens_seconds 100\n";
+        assert_eq!(parse_predicted_tokens_seconds(metrics), Some(42.5));
+        assert_eq!(parse_predicted_tokens_seconds("llamacpp:predicted_tokens_seconds 0\n"), None);
+        assert_eq!(parse_predicted_tokens_seconds("no gauges here\n"), None);
+    }
 }

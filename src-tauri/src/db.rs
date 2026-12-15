@@ -221,3 +221,50 @@ impl Db {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(tag: &str) -> (Db, PathBuf) {
+        let path = std::env::temp_dir().join(format!("whiteboard-test-{}-{tag}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+        (Db::new(path.clone()).unwrap(), path)
+    }
+
+    #[test]
+    fn board_crud_and_defaults() {
+        let (db, _path) = temp_db("crud");
+        let boards = db.list_boards().unwrap();
+        assert_eq!(boards.len(), 1);
+        assert_eq!(boards[0].name, "Board 1");
+        let id = boards[0].id;
+        // missing note/canvas rows behave (empty, None)
+        assert_eq!(db.get_note(id).unwrap(), "");
+        assert_eq!(db.get_canvas(id).unwrap(), None);
+        let b2 = db.create_board("Second").unwrap();
+        assert_eq!(db.list_boards().unwrap().len(), 2);
+        db.rename_board(b2.id, "Renamed").unwrap();
+        assert!(db.list_boards().unwrap().iter().any(|b| b.name == "Renamed"));
+        db.delete_board(b2.id).unwrap();
+        assert_eq!(db.list_boards().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn note_canvas_and_search_sanitization() {
+        let (db, _path) = temp_db("search");
+        let b = db.create_board("Project Alpha").unwrap();
+        db.save_note(b.id, "fix the login bug before Friday").unwrap();
+        assert_eq!(db.get_note(b.id).unwrap(), "fix the login bug before Friday");
+        db.save_canvas(b.id, "{\"elements\":[]}").unwrap();
+        assert_eq!(db.get_canvas(b.id).unwrap().unwrap(), "{\"elements\":[]}");
+        // plain term, punctuation-heavy FTS syntax, and empty query must not error
+        assert!(db.search("login").unwrap().iter().any(|(id, _)| *id == b.id));
+        assert!(db.search("\"login\" -bug OR (broken").unwrap().iter().any(|(id, _)| *id == b.id));
+        assert!(db.search("!!!").unwrap().is_empty());
+        assert!(db.search("").unwrap().is_empty());
+        assert!(db.search("alpha").unwrap().iter().any(|(id, _)| *id == b.id));
+    }
+}

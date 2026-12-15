@@ -31,11 +31,17 @@ export async function runWithRetry<T>(prompt: string, schema: unknown, zodSchema
 
 export type CanvasTextItem = { id: string; text: string };
 
-export function clusterElements(items: CanvasTextItem[]): Promise<Clusters> {
+/** Cap items sent to the model so huge/cluttered canvases stay fast and
+ * within context; items beyond the cap are left in place. */
+export const MAX_CLUSTER_ITEMS = 60;
+
+export function clusterElements(itemsIn: CanvasTextItem[]): Promise<Clusters> {
+  const items = itemsIn.slice(0, MAX_CLUSTER_ITEMS);
   const list = items.map((i) => `- id=${i.id}: ${i.text}`).join("\n");
+  const omitted = itemsIn.length > items.length ? `\n(Note: ${itemsIn.length - items.length} additional items were omitted.)` : "";
   return runWithRetry(
     `Group the following whiteboard text items into named topic clusters. ` +
-      `Every item id must appear in exactly one cluster. Use only the ids given.\n\n${list}`,
+      `Every item id must appear in exactly one cluster. Use only the ids given.${omitted}\n\n${list}`,
     ClusterJsonSchema,
     ClusterSchema,
   );

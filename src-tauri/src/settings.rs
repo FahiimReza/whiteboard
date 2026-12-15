@@ -39,3 +39,42 @@ pub fn save(dir: &std::path::Path, s: &Settings) -> Result<(), String> {
     let json = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
     std::fs::write(settings_path(dir), json).map_err(|e| e.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("whiteboard-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn clamped_bounds() {
+        let s = Settings { ngl: 5000, threads: -3, ctx: 10 }.clamped();
+        assert_eq!(s.ngl, 999);
+        assert_eq!(s.threads, 0);
+        assert_eq!(s.ctx, 512);
+        let s = Settings { ngl: -1, threads: 100, ctx: 999_999 }.clamped();
+        assert_eq!(s.ngl, 0);
+        assert_eq!(s.threads, 64);
+        assert_eq!(s.ctx, 131072);
+    }
+
+    #[test]
+    fn save_load_roundtrip_and_default() {
+        let dir = temp_dir("settings");
+        // missing file -> defaults
+        let d = load(&dir);
+        assert_eq!(d.ctx, 8192);
+        let s = Settings { ngl: 42, threads: 8, ctx: 4096 };
+        save(&dir, &s).unwrap();
+        let loaded = load(&dir);
+        assert_eq!(loaded.ngl, 42);
+        assert_eq!(loaded.threads, 8);
+        assert_eq!(loaded.ctx, 4096);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

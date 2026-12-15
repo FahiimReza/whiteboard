@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, type Settings } from "@/lib/api";
+import { api, type SaveSettingsResult } from "@/lib/api";
 
 export default function SettingsModal({
   open,
@@ -8,7 +8,7 @@ export default function SettingsModal({
 }: {
   open: boolean;
   onClose: () => void;
-  onSaved: (s: Settings) => void;
+  onSaved: (s: SaveSettingsResult) => void;
 }) {
   const [layers, setLayers] = useState(99);
   const [threads, setThreads] = useState(0);

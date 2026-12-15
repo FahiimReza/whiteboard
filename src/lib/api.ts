@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 export type Board = { id: number; name: string };
 export type Settings = { ngl: number; threads: number; ctx: number };
+export type SaveSettingsResult = { settings: Settings; restart_error: string | null };
 
 export const api = {
   listBoards: () => invoke<Board[]>("list_boards"),
@@ -16,5 +17,5 @@ export const api = {
   modelExists: () => invoke<boolean>("model_exists"),
   downloadModel: () => invoke<void>("download_model"),
   getSettings: () => invoke<Settings>("get_settings"),
-  saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
+  saveSettings: (settings: Settings) => invoke<SaveSettingsResult>("save_settings", { settings }),
 };
