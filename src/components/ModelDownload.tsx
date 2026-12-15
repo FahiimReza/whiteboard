@@ -7,7 +7,7 @@ type Progress = { downloaded: number; total: number };
 const MB = (n: number) => `${(n / 1_000_000).toFixed(1)} MB`;
 
 export default function ModelDownload() {
-  const [state, setState] = useState<"checking" | "missing" | "downloading" | "done" | "error">("checking");
+  const [state, setState] = useState<"checking" | "missing" | "corrupt" | "downloading" | "done" | "error">("checking");
   const [progress, setProgress] = useState<Progress>({ downloaded: 0, total: 0 });
   const [error, setError] = useState("");
   const [partBytes, setPartBytes] = useState(0);
@@ -20,7 +20,8 @@ export default function ModelDownload() {
         .then((info) => {
           if (cancelled) return;
           setPartBytes(info.part_bytes);
-          if (info.exists) setState("done");
+          if (info.exists && info.verified) setState("done");
+          else if (info.exists) setState((s) => (s === "downloading" ? s : "corrupt"));
           else setState((s) => (s === "downloading" || s === "error" ? s : "missing"));
         })
         .catch((e) => {
@@ -77,6 +78,11 @@ export default function ModelDownload() {
       {state === "missing" && partBytes === 0 && (
         <p className="text-xs text-gray-600">Qwen3-4B (Q4_K_M, ~2.5 GB) is not downloaded yet. AI actions need it.</p>
       )}
+      {state === "corrupt" && (
+        <p className="text-xs text-red-600">
+          The downloaded model failed its SHA-256 integrity check, so it won't be started. Re-download replaces it with a clean copy (~2.5 GB).
+        </p>
+      )}
       {state === "missing" && partBytes > 0 && (
         <p className="text-xs text-gray-600">
           A partial download ({MB(partBytes)}) is saved — Resume continues from there instead of starting over.
@@ -100,7 +106,9 @@ export default function ModelDownload() {
       >
         {state === "downloading"
           ? "Downloading…"
-          : state === "error"
+          : state === "corrupt"
+            ? "Re-download model"
+            : state === "error"
             ? partBytes > 0
               ? "Resume download"
               : "Retry download"

@@ -182,6 +182,19 @@ fn model_file(dir: &std::path::Path) -> std::path::PathBuf {
     model_manager::model_path(dir.to_path_buf())
 }
 
+/// Record a failed sidecar start in managed state (placeholder when none
+/// exists yet, otherwise patch port/token so llm_info stays answerable).
+fn sidecar_failed(app: &AppHandle, port: u16, token: String) {
+    if app.try_state::<SharedSidecar>().is_none() {
+        app.manage(Arc::new(Mutex::new(llm_sidecar::placeholder(port, token))) as SharedSidecar);
+    } else if let Some(state) = app.try_state::<SharedSidecar>()
+        && let Ok(mut g) = state.lock()
+    {
+        g.port = port;
+        g.token = token;
+    }
+}
+
 /// (Re)spawn the sidecar with the given settings, replacing any running
 /// child. Returns Err (without killing a working sidecar if the new spawn
 /// target is invalid is avoided by checking inputs first via spawn()).
@@ -190,6 +203,21 @@ fn restart_sidecar(app: &AppHandle, settings: &settings::Settings) -> Result<(),
     let model = model_file(&dir);
     let port = free_port();
     let token = random_token();
+    // Verify the model before spawning (cached by size+mtime, so this is
+    // free after the first check in this process). On mismatch, do not
+    // start the sidecar; the UI offers a re-download.
+    if model.is_file() {
+        match model_manager::verify_model(&model) {
+            Ok(true) => {}
+            Ok(false) => {
+                let msg = "The downloaded model failed its SHA-256 integrity check and was not started. Use \"Re-download model\" in the sidebar to fetch a clean copy.";
+                emit_status(app, "missing-model", port, Some(msg.to_string()));
+                sidecar_failed(app, port, token);
+                return Err("model-sha-mismatch".to_string());
+            }
+            Err(e) => eprintln!("whiteboard: model verification skipped ({e})"),
+        }
+    }
     // kill existing child before replacing so ports/GPU memory are freed
     if let Some(state) = app.try_state::<SharedSidecar>() {
         state.lock().map_err(|e| e.to_string())?.kill_child();
@@ -206,14 +234,7 @@ fn restart_sidecar(app: &AppHandle, settings: &settings::Settings) -> Result<(),
         Err(e) => {
             let state_name = if e.starts_with("model-not-downloaded") { "missing-model" } else { "error" };
             emit_status(app, state_name, port, Some(e.clone()));
-            if app.try_state::<SharedSidecar>().is_none() {
-                app.manage(Arc::new(Mutex::new(llm_sidecar::placeholder(port, token))) as SharedSidecar);
-            } else if let Some(state) = app.try_state::<SharedSidecar>()
-                && let Ok(mut g) = state.lock()
-            {
-                g.port = port;
-                g.token = token;
-            }
+            sidecar_failed(app, port, token);
             Err(e)
         }
     }
@@ -454,6 +475,8 @@ fn model_exists(app: AppHandle) -> bool {
 struct ModelInfo {
     path: String,
     exists: bool,
+    /// Present AND passed the SHA-256 integrity check (cached by size+mtime).
+    verified: bool,
     file: String,
     part_bytes: u64,
 }
@@ -462,8 +485,11 @@ struct ModelInfo {
 fn model_info(app: AppHandle) -> Result<ModelInfo, String> {
     let dir = resolve_data_dir(&app)?;
     let path = model_file(&dir);
+    let exists = path.is_file();
+    let verified = exists && model_manager::verify_model(&path).unwrap_or(false);
     Ok(ModelInfo {
-        exists: path.is_file(),
+        exists,
+        verified,
         file: model_manager::MODEL_FILE.to_string(),
         path: path.display().to_string(),
         part_bytes: model_manager::part_len(&dir),

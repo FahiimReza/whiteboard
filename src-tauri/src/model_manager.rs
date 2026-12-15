@@ -97,13 +97,53 @@ fn sha256_of(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// Cache of the last successful verification, keyed by (path, size, mtime):
+/// hashing 2.5 GB on every spawn would stall startup, so an unchanged file
+/// (same size+mtime) is not re-hashed within this process. Any rewrite of
+/// the file changes the key and forces a re-check. Failures are not cached.
+static VERIFY_CACHE: std::sync::Mutex<Option<(PathBuf, u64, std::time::SystemTime)>> =
+    std::sync::Mutex::new(None);
+
+fn cache_key(path: &Path) -> Option<(PathBuf, u64, std::time::SystemTime)> {
+    let md = std::fs::metadata(path).ok()?;
+    Some((path.to_path_buf(), md.len(), md.modified().ok()?))
+}
+
+/// True when the file at `path` matches the expected model SHA-256
+/// (from cache when the file is unchanged since the last good check).
+pub fn verify_model(path: &Path) -> Result<bool, String> {
+    let key = cache_key(path).ok_or_else(|| "model file not found".to_string())?;
+    if let Ok(guard) = VERIFY_CACHE.lock()
+        && guard.as_ref() == Some(&key)
+    {
+        return Ok(true);
+    }
+    let ok = sha256_of(path)? == MODEL_SHA256;
+    if ok
+        && let Ok(mut guard) = VERIFY_CACHE.lock()
+    {
+        *guard = Some(key);
+    }
+    Ok(ok)
+}
+
+/// Prime the cache after a hash we just performed (e.g. a fresh download),
+/// so the pre-spawn verification does not hash the file again.
+pub fn remember_verified(path: &Path) {
+    if let Some(key) = cache_key(path)
+        && let Ok(mut guard) = VERIFY_CACHE.lock()
+    {
+        *guard = Some(key);
+    }
+}
+
 pub fn download(dir: PathBuf, progress: impl Fn(u64, u64)) -> Result<(), String> {
     let models_dir = dir.join("models");
     std::fs::create_dir_all(&models_dir).map_err(|e| e.to_string())?;
     check_free_space(&models_dir)?;
 
     let target = model_path(dir.clone());
-    if target.is_file() && sha256_of(&target)? == MODEL_SHA256 {
+    if target.is_file() && verify_model(&target).unwrap_or(false) {
         progress(1, 1);
         return Ok(());
     }
@@ -186,6 +226,7 @@ pub fn download(dir: PathBuf, progress: impl Fn(u64, u64)) -> Result<(), String>
         return Err("Downloaded model failed its integrity check (SHA-256 mismatch) and the partial file was discarded. Press Retry to download again.".to_string());
     }
     std::fs::rename(&part, &target).map_err(|e| e.to_string())?;
+    remember_verified(&target);
     Ok(())
 }
 
@@ -223,6 +264,31 @@ mod tests {
         // spuriously fail there.
         let d = temp_dir("check");
         assert!(check_free_space(&d).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn verify_model_rejects_wrong_content() {
+        let d = temp_dir("verify");
+        let p = model_path(d.clone());
+        std::fs::write(&p, b"not the model").unwrap();
+        assert!(!verify_model(&p).unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn verify_cache_key_changes_with_file() {
+        let d = temp_dir("vkey");
+        let p = model_path(d.clone());
+        std::fs::write(&p, b"12345").unwrap();
+        let k1 = cache_key(&p).unwrap();
+        std::fs::write(&p, b"123456").unwrap();
+        let k2 = cache_key(&p).unwrap();
+        assert_ne!(k1, k2, "size (and mtime) change must change the cache key");
+        // A cached good key must not bless a tampered file afterwards.
+        remember_verified(&p);
+        std::fs::write(&p, b"tampered!").unwrap();
+        assert!(!verify_model(&p).unwrap());
         let _ = std::fs::remove_dir_all(&d);
     }
 }
