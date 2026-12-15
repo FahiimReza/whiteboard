@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useFocusTrap } from "@/lib/useFocusTrap";
 
 export type AiActionId = "cluster" | "summarize" | "flowchart" | "rewrite";
 
@@ -22,6 +23,8 @@ export default function AiCommandPalette({
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const trapRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(trapRef, open);
 
   useEffect(() => {
     if (!open) return;
@@ -50,8 +53,8 @@ export default function AiCommandPalette({
   };
 
   return (
-    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50" onClick={onClose}>
-      <div className="wb-modal" onClick={(e) => e.stopPropagation()}>
+    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50" onClick={onClose} role="dialog" aria-modal="true" aria-label="AI actions">
+      <div ref={trapRef} className="wb-modal" onClick={(e) => e.stopPropagation()}>
         <div className="font-bold mb-2">AI Actions</div>
         {ACTIONS.map((a) => (
           <button

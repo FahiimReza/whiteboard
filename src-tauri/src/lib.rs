@@ -14,22 +14,43 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent};
 type SharedSidecar = Arc<Mutex<Sidecar>>;
 
 /// Lockable DB handle (#18): `db` is None while the encrypted database is
-/// locked (before unlock at startup). `passphrase` is held only in memory
-/// so the file can be re-encrypted on clean exit; it is never persisted.
+/// locked (before unlock at startup). When encryption is enabled the DB
+/// runs in memory (`in_memory`): the decrypted bytes are never written to
+/// disk, so a crash cannot leave plaintext behind — the encrypted file is
+/// rewritten on clean exit and at most every PERSIST_INTERVAL_SECS after
+/// successful commands. `passphrase` is held only in memory; never persisted.
 struct DbState {
     db: Option<Db>,
     passphrase: Option<String>,
+    in_memory: bool,
+    dir: Option<std::path::PathBuf>,
+    last_persist: Option<std::time::Instant>,
 }
 type SharedDb = Arc<Mutex<DbState>>;
 
 const LOCKED_ERROR: &str = "database is locked: enter your encryption passphrase to unlock";
+const PERSIST_INTERVAL_SECS: u64 = 30;
 
 fn with_db<T>(state: &SharedDb, f: impl FnOnce(&Db) -> Result<T, String>) -> Result<T, String> {
-    let guard = state.lock().map_err(|e| e.to_string())?;
-    match &guard.db {
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
+    let result = match &guard.db {
         Some(db) => f(db),
         None => Err(LOCKED_ERROR.to_string()),
+    };
+    // Encrypted in-memory DB: periodically persist the encrypted file so a
+    // crash loses at most ~PERSIST_INTERVAL_SECS of work (never plaintext).
+    if result.is_ok() && guard.passphrase.is_some() && guard.in_memory {
+        let due = guard
+            .last_persist
+            .map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(PERSIST_INTERVAL_SECS));
+        if due
+            && let Some(dir) = guard.dir.clone()
+            && let Err(e) = persist_encrypted(&mut guard, &dir)
+        {
+            eprintln!("whiteboard: encrypted DB persist failed: {e}");
+        }
     }
+    result
 }
 
 fn db_paths(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -38,52 +59,69 @@ fn db_paths(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
     (plain, encrypted)
 }
 
-/// On clean exit with encryption enabled: checkpoint + close the DB,
-/// encrypt the file to `.db.enc`, and delete the plaintext (+WAL/SHM).
-/// Best-effort: any failure is logged and the plaintext is left in place
-/// rather than risking data loss.
+/// Remove every plaintext database artefact (main file, WAL sidecars, temps).
+fn remove_plain_files(dir: &std::path::Path) {
+    for name in [
+        "whiteboard.db",
+        "whiteboard.db-wal",
+        "whiteboard.db-shm",
+        "whiteboard.db-journal",
+        "whiteboard.db.tmp",
+    ] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
+/// Encrypt `bytes` to `whiteboard.db.enc` atomically (tmp + rename).
+fn write_encrypted_db(
+    dir: &std::path::Path,
+    passphrase: &str,
+    salt: &[u8],
+    bytes: &[u8],
+) -> Result<(), String> {
+    let cipher = enc::encrypt_bytes(passphrase, salt, bytes)?;
+    let tmp = dir.join("whiteboard.db.enc.tmp");
+    std::fs::write(&tmp, cipher).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dir.join("whiteboard.db.enc")).map_err(|e| e.to_string())
+}
+
+/// Serialize the in-memory/file DB and write it encrypted. No-op without a
+/// passphrase or stored salt. Caller must hold the state lock (guard).
+fn persist_encrypted(guard: &mut DbState, dir: &std::path::Path) -> Result<(), String> {
+    let (Some(passphrase), Some(db)) = (&guard.passphrase, &guard.db) else {
+        return Ok(());
+    };
+    let settings = settings::load(dir);
+    let Some(salt_hex) = &settings.enc_salt else {
+        return Ok(());
+    };
+    let salt = enc::from_hex(salt_hex)?;
+    let _ = db.checkpoint();
+    let bytes = db.serialize_to_vec()?;
+    write_encrypted_db(dir, passphrase, &salt, &bytes)?;
+    guard.last_persist = Some(std::time::Instant::now());
+    Ok(())
+}
+
+/// On clean exit with encryption enabled: persist the DB encrypted and
+/// make sure no plaintext copy remains. With the in-memory design the
+/// plaintext bytes never touched disk; stray legacy plaintext files are
+/// removed. Best-effort: failures are logged.
 fn encrypt_db_on_exit(app: &AppHandle) {
     let Some(state) = app.try_state::<SharedDb>() else { return };
-    let (passphrase, had_db) = {
-        let Ok(mut guard) = state.lock() else { return };
-        let had_db = guard.db.is_some();
-        if had_db {
-            if let Some(db) = &guard.db {
-                let _ = db.checkpoint();
-            }
-            guard.db = None;
-        }
-        (guard.passphrase.clone(), had_db)
-    };
-    let Some(passphrase) = passphrase else { return };
-    let Ok(dir) = resolve_data_dir(app) else { return };
-    let settings = settings::load(&dir);
-    let (Some(salt_hex), Some(_verifier)) = (&settings.enc_salt, &settings.enc_verifier) else {
-        return;
-    };
-    let Ok(salt) = enc::from_hex(salt_hex) else { return };
-    let (plain, encrypted) = db_paths(&dir);
-    if !plain.is_file() {
+    let Ok(mut guard) = state.lock() else { return };
+    if guard.passphrase.is_none() {
         return;
     }
-    match std::fs::read(&plain)
-        .map_err(|e| e.to_string())
-        .and_then(|bytes| enc::encrypt_bytes(&passphrase, &salt, &bytes))
-    {
-        Ok(cipher) => {
-            let tmp = dir.join("whiteboard.db.enc.tmp");
-            if std::fs::write(&tmp, cipher).is_ok() && std::fs::rename(&tmp, &encrypted).is_ok() {
-                let _ = std::fs::remove_file(&plain);
-                let _ = std::fs::remove_file(dir.join("whiteboard.db-wal"));
-                let _ = std::fs::remove_file(dir.join("whiteboard.db-shm"));
-                eprintln!("whiteboard: database encrypted at exit");
-            } else {
-                eprintln!("whiteboard: could not write encrypted database; plaintext left in place");
-            }
-        }
-        Err(e) => eprintln!("whiteboard: database encryption failed ({e}); plaintext left in place"),
+    let Some(dir) = guard.dir.clone().or_else(|| resolve_data_dir(app).ok()) else {
+        return;
+    };
+    if let Err(e) = persist_encrypted(&mut guard, &dir) {
+        eprintln!("whiteboard: database encryption at exit failed: {e}");
+        return;
     }
-    let _ = had_db;
+    remove_plain_files(&dir);
+    eprintln!("whiteboard: database encrypted at exit");
 }
 
 #[derive(Serialize, Clone)]
@@ -194,21 +232,23 @@ fn db_locked(state: tauri::State<'_, SharedDb>) -> bool {
 #[tauri::command]
 fn unlock_database(app: AppHandle, passphrase: String) -> Result<(), String> {
     let dir = resolve_data_dir(&app)?;
-    let (plain, encrypted) = db_paths(&dir);
+    let (_plain, encrypted) = db_paths(&dir);
     if !encrypted.is_file() {
         return Err("no encrypted database found".into());
     }
     let cipher = std::fs::read(&encrypted).map_err(|e| e.to_string())?;
     let plain_bytes = enc::decrypt_bytes(&passphrase, &cipher)?;
-    let tmp = dir.join("whiteboard.db.tmp");
-    std::fs::write(&tmp, &plain_bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &plain).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&encrypted);
-    let db = Db::new(plain)?;
+    // Decrypted DB lives only in RAM from here on; the .enc file stays as
+    // the on-disk copy until the next persist/exit overwrites it.
+    let db = Db::new_in_memory_from_bytes(plain_bytes)?;
+    remove_plain_files(&dir);
     let state = app.state::<SharedDb>();
     let mut guard = state.lock().map_err(|e| e.to_string())?;
     guard.db = Some(db);
     guard.passphrase = Some(passphrase);
+    guard.in_memory = true;
+    guard.dir = Some(dir);
+    guard.last_persist = Some(std::time::Instant::now());
     Ok(())
 }
 
@@ -228,23 +268,64 @@ fn set_encryption(app: AppHandle, passphrase: String, state: tauri::State<'_, Sh
     if passphrase.chars().count() < 8 {
         return Err("passphrase must be at least 8 characters".into());
     }
+    let dir = resolve_data_dir(&app)?;
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
+    if guard.db.is_none() {
+        return Err("unlock the database before changing encryption settings".into());
+    }
     let salt = enc::random_salt()?;
     let verifier = enc::verifier_hex(&passphrase, &salt);
-    let mut current = settings::load(&resolve_data_dir(&app)?);
+    // 1) Write the encrypted copy from the live DB first (no data-loss window).
+    let bytes = {
+        let db = guard.db.as_ref().unwrap();
+        let _ = db.checkpoint();
+        db.serialize_to_vec()?
+    };
+    write_encrypted_db(&dir, &passphrase, &salt, &bytes)?;
+    // 2) Persist salt/verifier settings.
+    let mut current = settings::load(&dir);
     current.enc_salt = Some(enc::to_hex(&salt));
     current.enc_verifier = Some(verifier);
     persist_settings_both(&app, &current)?;
-    state.lock().map_err(|e| e.to_string())?.passphrase = Some(passphrase);
+    // 3) Move the live DB to memory-only and delete plaintext files.
+    if !guard.in_memory {
+        guard.db = Some(Db::new_in_memory_from_bytes(bytes)?);
+        guard.in_memory = true;
+        remove_plain_files(&dir);
+    }
+    guard.passphrase = Some(passphrase);
+    guard.dir = Some(dir);
+    guard.last_persist = Some(std::time::Instant::now());
     Ok(current)
 }
 
 #[tauri::command]
 fn disable_encryption(app: AppHandle, state: tauri::State<'_, SharedDb>) -> Result<settings::Settings, String> {
-    let mut current = settings::load(&resolve_data_dir(&app)?);
+    let dir = resolve_data_dir(&app)?;
+    let (_plain, encrypted) = db_paths(&dir);
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
+    if guard.db.is_none() && encrypted.is_file() {
+        return Err("unlock the database before changing encryption settings".into());
+    }
+    if let Some(db) = &guard.db {
+        // Write the plaintext DB back out (consciously unencrypting).
+        let bytes = db.serialize_to_vec()?;
+        let tmp = dir.join("whiteboard.db.tmp");
+        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        let (plain, _) = db_paths(&dir);
+        std::fs::rename(&tmp, &plain).map_err(|e| e.to_string())?;
+        if guard.in_memory {
+            guard.db = Some(Db::new(plain)?);
+            guard.in_memory = false;
+        }
+        let _ = std::fs::remove_file(&encrypted);
+    }
+    let mut current = settings::load(&dir);
     current.enc_salt = None;
     current.enc_verifier = None;
     persist_settings_both(&app, &current)?;
-    state.lock().map_err(|e| e.to_string())?.passphrase = None;
+    guard.passphrase = None;
+    guard.last_persist = None;
     Ok(current)
 }
 
@@ -367,9 +448,9 @@ pub fn run() {
             // Encrypted DB present (#18): start locked; the UI prompts for
             // the passphrase and calls unlock_database before any board use.
             let initial = if encrypted.is_file() {
-                DbState { db: None, passphrase: None }
+                DbState { db: None, passphrase: None, in_memory: false, dir: Some(dir.clone()), last_persist: None }
             } else {
-                DbState { db: Some(Db::new(plain)?), passphrase: None }
+                DbState { db: Some(Db::new(plain)?), passphrase: None, in_memory: false, dir: Some(dir.clone()), last_persist: None }
             };
             app.manage(Arc::new(Mutex::new(initial)) as SharedDb);
             // Reap a llama-server orphaned by a force-killed previous run (#19).

@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useFocusTrap } from "@/lib/useFocusTrap";
 
 /** Quick capture (#25): title + body → a new board whose note is the body. */
 export default function QuickCapture({
@@ -14,6 +15,8 @@ export default function QuickCapture({
   const [body, setBody] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const trapRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(trapRef, open);
 
   useEffect(() => {
     if (!open) return;
@@ -45,7 +48,7 @@ export default function QuickCapture({
 
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50" onClick={onClose} role="dialog" aria-modal="true" aria-label="Quick capture">
-      <div className="wb-modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={trapRef} className="wb-modal" onClick={(e) => e.stopPropagation()}>
         <div className="font-bold mb-2">⚡ Quick capture</div>
         <label className="block text-sm mb-2">
           Title

@@ -9,10 +9,12 @@
 //!   tag = HMAC-SHA256(mac_key, nonce || ciphertext)   (encrypt-then-MAC)
 //! File format: "WBENC1" || salt[16] || nonce[16] || ciphertext || tag[32]
 //!
-//! This encrypts the SQLite file at rest when the app exits cleanly; the
-//! database is plaintext while the app is running (see README trade-offs).
-//! It is not SQLCipher: there is no per-page encryption, and an interrupted
-//! (force-killed) session leaves the plaintext file in place.
+//! This is a basic, custom whole-file scheme (SQLCipher would be
+//! preferable; `bundled-sqlcipher` does not build on this Windows setup —
+//! it needs an OpenSSL SDK, and the vendored-OpenSSL build needs a full
+//! Perl). The decrypted database is held only in memory by the app
+//! (SQLite deserialize), so no plaintext copy is written to disk while
+//! encryption is on — including after a crash.
 
 use sha2::{Digest, Sha256};
 

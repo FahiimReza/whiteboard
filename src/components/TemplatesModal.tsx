@@ -1,5 +1,6 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { TEMPLATE_IDS, TEMPLATE_LABELS, type TemplateId } from "@/lib/canvasElements";
+import { useFocusTrap } from "@/lib/useFocusTrap";
 
 const HINTS: Record<TemplateId, string> = {
   brainstorm: "Frame with six sticky notes for idea capture",
@@ -18,6 +19,8 @@ export default function TemplatesModal({
   onClose: () => void;
   onPick: (t: TemplateId) => void;
 }) {
+  const trapRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(trapRef, open);
   useEffect(() => {
     if (!open) return;
     const h = (e: KeyboardEvent) => {
@@ -30,7 +33,7 @@ export default function TemplatesModal({
   if (!open) return null;
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50" onClick={onClose} role="dialog" aria-modal="true" aria-label="Templates">
-      <div className="wb-modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={trapRef} className="wb-modal" onClick={(e) => e.stopPropagation()}>
         <div className="font-bold mb-2">New board from template</div>
         {TEMPLATE_IDS.map((t) => (
           <button

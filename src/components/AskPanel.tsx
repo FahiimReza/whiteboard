@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import { llmStream } from "@/lib/aiClient";
 import { buildAskPrompt, extractiveAnswer, scoreDoc, type RetrievedDoc } from "@/lib/ask";
+import { useFocusTrap } from "@/lib/useFocusTrap";
 
 /**
  * "Ask your notes" (#22/#23): FTS5 retrieval → streamed LLM answer with
@@ -24,6 +25,8 @@ export default function AskPanel({
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState("");
   const abortRef = useRef<AbortController | null>(null);
+  const trapRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(trapRef, open);
 
   useEffect(() => {
     if (!open) return;
@@ -99,7 +102,7 @@ export default function AskPanel({
 
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50" onClick={onClose} role="dialog" aria-modal="true" aria-label="Ask your notes">
-      <div className="wb-modal w-[34rem]" onClick={(e) => e.stopPropagation()}>
+      <div ref={trapRef} className="wb-modal w-[34rem]" onClick={(e) => e.stopPropagation()}>
         <div className="font-bold mb-2">💬 Ask your notes</div>
         <form
           className="flex gap-1 mb-2"

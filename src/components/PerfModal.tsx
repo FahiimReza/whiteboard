@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { benchmarkSteps, formatHeapMB } from "@/lib/perf";
+import { useFocusTrap } from "@/lib/useFocusTrap";
 
 /** Performance panel (#30): startup timing (recorded by App when boards
  * finish loading), JS heap if the WebView exposes it, live element count,
@@ -16,6 +17,8 @@ export default function PerfModal({
   elementCount: number;
 }) {
   const [benchMs, setBenchMs] = useState<number | null>(null);
+  const trapRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(trapRef, open);
 
   useEffect(() => {
     if (!open) return;
@@ -33,7 +36,7 @@ export default function PerfModal({
 
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50" onClick={onClose} role="dialog" aria-modal="true" aria-label="Performance">
-      <div className="wb-modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={trapRef} className="wb-modal" onClick={(e) => e.stopPropagation()}>
         <div className="font-bold mb-2">📊 Performance</div>
         <dl className="text-sm space-y-1">
           <div className="flex justify-between gap-4">

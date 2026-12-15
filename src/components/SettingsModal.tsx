@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type ModelInfo, type SaveSettingsResult } from "@/lib/api";
 import { normalizeTheme } from "@/lib/theme";
+import { useFocusTrap } from "@/lib/useFocusTrap";
 
 export default function SettingsModal({
   open,
@@ -23,6 +24,17 @@ export default function SettingsModal({
   const [model, setModel] = useState<ModelInfo | null>(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const trapRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(trapRef, open);
+
+  useEffect(() => {
+    if (!open) return;
+    const h = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [open, onClose]);
 
   useEffect(() => {
     if (!open) return;
@@ -69,7 +81,7 @@ export default function SettingsModal({
 
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50" onClick={onClose} role="dialog" aria-modal="true" aria-label="Settings">
-      <div className="wb-modal space-y-2" onClick={(e) => e.stopPropagation()}>
+      <div ref={trapRef} className="wb-modal space-y-2" onClick={(e) => e.stopPropagation()}>
         <div className="font-bold">Settings</div>
         <label className="block">
           GPU layers (ngl, 99 = all){" "}
@@ -114,8 +126,8 @@ export default function SettingsModal({
           <legend className="text-sm font-bold px-1">Database encryption</legend>
           <p className="text-xs text-gray-500 dark:text-gray-400">
             {encVerifier
-              ? "Enabled: on clean exit the database file is encrypted with this passphrase and deleted; you will be prompted at next launch. While the app runs the DB is plaintext — a force-kill leaves it readable (see README)."
-              : "Disabled: the database file is stored in plaintext. Enabling encrypts it on exit (PBKDF2-HMAC-SHA256, 100k iterations)."}
+              ? "Enabled — basic protection. Your database is stored encrypted on disk (PBKDF2-HMAC-SHA256, 100k iterations) and is decrypted only in memory while the app runs: no readable copy is written to disk, even if the app crashes. Changes are re-encrypted at least every 30 seconds and on exit, so a crash can lose up to ~30 seconds of edits. WARNING: if you lose or forget this passphrase, the database cannot be recovered — export a backup (ZIP) first so you always have a way back."
+              : "Disabled: the database file is stored in plaintext. Enabling gives basic protection only: the DB is encrypted on disk (PBKDF2-HMAC-SHA256, 100k iterations) and held only in memory while running. WARNING: a lost passphrase cannot be recovered — export a backup first."}
           </p>
           <div className="flex gap-1">
             <input
@@ -150,7 +162,7 @@ export default function SettingsModal({
                 className="border border-red-400 text-red-600 rounded px-2 py-1 text-sm disabled:opacity-50"
                 disabled={encBusy}
                 onClick={() => {
-                  if (!confirm("Disable database encryption? The DB will be stored in plaintext from now on.")) return;
+                  if (!confirm("Disable database encryption? The DB will be stored in plaintext from now on. (Disabling does not need the passphrase again — anyone who can use the unlocked app can turn this off.)")) return;
                   setEncBusy(true);
                   api
                     .disableEncryption()

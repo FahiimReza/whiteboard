@@ -1,5 +1,6 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import type { Board } from "@/lib/api";
+import { useFocusTrap } from "@/lib/useFocusTrap";
 
 export default function TrashModal({
   open,
@@ -14,6 +15,8 @@ export default function TrashModal({
   onRestore: (id: number) => void;
   onPermanentDelete: (id: number) => void;
 }) {
+  const trapRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(trapRef, open);
   useEffect(() => {
     if (!open) return;
     const h = (e: KeyboardEvent) => {
@@ -26,7 +29,7 @@ export default function TrashModal({
   if (!open) return null;
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50" onClick={onClose} role="dialog" aria-modal="true" aria-label="Trash">
-      <div className="wb-modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={trapRef} className="wb-modal" onClick={(e) => e.stopPropagation()}>
         <div className="font-bold mb-2">🗑 Trash</div>
         {trash.length === 0 && <p className="text-sm text-gray-500 dark:text-gray-400">Trash is empty. Deleted boards land here first and can be restored.</p>}
         <div className="space-y-1 max-h-72 overflow-auto">

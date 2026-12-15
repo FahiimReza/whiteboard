@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, DatabaseName};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -93,6 +93,47 @@ impl Db {
         let db = Db { conn: Mutex::new(conn) };
         db.migrate()?;
         Ok(db)
+    }
+
+    /// In-memory DB restored from serialized bytes (#18 hardened): the
+    /// decrypted database then exists only in RAM, so a crash/force-kill
+    /// can never leave a plaintext file on disk. `bytes` ownership passes
+    /// to SQLite (SQLITE_DESERIALIZE_FREEONCLOSE).
+    pub fn new_in_memory_from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
+        use rusqlite::ffi;
+        use rusqlite::serialize::OwnedData;
+        use std::ptr::NonNull;
+        let len = bytes.len();
+        let ptr = unsafe { ffi::sqlite3_malloc64(len as u64) };
+        let nn = NonNull::new(ptr)
+            .ok_or("out of memory restoring encrypted database")?
+            .cast::<u8>();
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), nn.as_ptr(), len);
+        }
+        drop(bytes);
+        let data = unsafe { OwnedData::from_raw_nonnull(nn, len) };
+        let mut conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        conn.deserialize(DatabaseName::Main, data, false)
+            .map_err(|e| e.to_string())?;
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
+            .map_err(|e| e.to_string())?;
+        let db = Db { conn: Mutex::new(conn) };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    /// Serialize the whole database to bytes (for encrypted persistence).
+    /// Switches journal mode to DELETE first: a WAL-format image cannot be
+    /// deserialized into an in-memory DB (SQLITE_CANTOPEN). No-op on
+    /// in-memory DBs; the file-backed DB returns to WAL when reopened.
+    pub fn serialize_to_vec(&self) -> Result<Vec<u8>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;");
+        let data = conn
+            .serialize(DatabaseName::Main)
+            .map_err(|e| e.to_string())?;
+        Ok(data.to_vec())
     }
 
     fn migrate(&self) -> Result<(), String> {
@@ -662,5 +703,25 @@ mod tests {
         db.delete_board(b.id).unwrap();
         assert!(db.list_trash().unwrap().is_empty());
         assert_eq!(db.get_note(b.id).unwrap(), "");
+    }
+
+    #[test]
+    fn serialize_in_memory_roundtrip() {
+        // #18 hardened: file DB -> serialized bytes -> in-memory DB keeps
+        // data (incl. FTS search) and stays writable; re-serializing the
+        // in-memory DB after a write captures the write.
+        let (db, _p) = temp_db("ser");
+        let b = db.create_board("SerBoard").unwrap();
+        db.save_note(b.id, "memonly searchable zebra").unwrap();
+        let bytes = db.serialize_to_vec().unwrap();
+        assert!(bytes.starts_with(b"SQLite format 3\0"));
+        let mem = Db::new_in_memory_from_bytes(bytes).unwrap();
+        assert!(mem.list_boards().unwrap().iter().any(|x| x.id == b.id && x.name == "SerBoard"));
+        assert_eq!(mem.get_note(b.id).unwrap(), "memonly searchable zebra");
+        assert!(mem.search("zebra").unwrap().iter().any(|h| h.board_id == b.id));
+        mem.save_note(b.id, "after in-memory write").unwrap();
+        let bytes2 = mem.serialize_to_vec().unwrap();
+        let mem2 = Db::new_in_memory_from_bytes(bytes2).unwrap();
+        assert_eq!(mem2.get_note(b.id).unwrap(), "after in-memory write");
     }
 }

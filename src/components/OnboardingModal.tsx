@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "@/lib/api";
+import { useFocusTrap } from "@/lib/useFocusTrap";
 
 /**
  * First-run onboarding (#28): explains the one-time model download.
@@ -11,6 +12,8 @@ export default function OnboardingModal({ open, onClose }: { open: boolean; onCl
   const [progress, setProgress] = useState<{ downloaded: number; total: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const trapRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(trapRef, open);
 
   useEffect(() => {
     if (!open) return;
@@ -20,6 +23,15 @@ export default function OnboardingModal({ open, onClose }: { open: boolean; onCl
     );
     return () => unlisten?.();
   }, [open]);
+
+  useEffect(() => {
+    if (!open || busy) return;
+    const h = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [open, busy, onClose]);
 
   if (!open) return null;
 
@@ -40,7 +52,7 @@ export default function OnboardingModal({ open, onClose }: { open: boolean; onCl
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" role="dialog" aria-modal="true" aria-label="Welcome — local AI setup">
-      <div className="wb-modal w-[30rem]">
+      <div ref={trapRef} className="wb-modal w-[30rem]">
         <div className="font-bold text-lg mb-2">Welcome 👋</div>
         <div className="text-sm space-y-2 mb-3">
           <p>

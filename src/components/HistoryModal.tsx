@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type HistoryEntry } from "@/lib/api";
+import { useFocusTrap } from "@/lib/useFocusTrap";
 
 const fmtTime = (secs: number) => new Date(secs * 1000).toLocaleString();
 
@@ -23,6 +24,8 @@ export default function HistoryModal({
   const [entries, setEntries] = useState<HistoryEntry[]>([]);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const trapRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(trapRef, open);
 
   const refresh = useCallback(async () => {
     if (boardId == null) return;
@@ -63,7 +66,7 @@ export default function HistoryModal({
 
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50" onClick={onClose} role="dialog" aria-modal="true" aria-label="Version history">
-      <div className="wb-modal w-[30rem]" onClick={(e) => e.stopPropagation()}>
+      <div ref={trapRef} className="wb-modal w-[30rem]" onClick={(e) => e.stopPropagation()}>
         <div className="font-bold mb-1">Version history — {boardName}</div>
         <p className="text-xs text-gray-500 dark:text-gray-400 mb-2">
           Automatic snapshots are taken as you save (throttled, newest 50 kept). Restoring snapshots the current

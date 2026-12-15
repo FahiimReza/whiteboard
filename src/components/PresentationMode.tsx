@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { presentationSteps, type AnyEl } from "@/lib/canvasElements";
+import { useFocusTrap } from "@/lib/useFocusTrap";
 
 /** Full-screen (overlay) presentation: steps through frames in reading
  * order, moving the Excalidraw viewport to fit each step. The overlay is
@@ -17,6 +18,8 @@ export default function PresentationMode({
 }) {
   const steps = useMemo(() => presentationSteps(elements), [elements]);
   const [index, setIndex] = useState(0);
+  const trapRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(trapRef, open);
 
   const go = useCallback(
     (i: number) => {
@@ -55,7 +58,7 @@ export default function PresentationMode({
   const step = steps[index];
   return (
     <div className="fixed inset-0 z-50 pointer-events-none" role="dialog" aria-modal="true" aria-label="Presentation mode">
-      <div className="absolute top-3 left-1/2 -translate-x-1/2 bg-black/80 text-white rounded px-3 py-2 pointer-events-auto flex items-center gap-3">
+      <div ref={trapRef} className="absolute top-3 left-1/2 -translate-x-1/2 bg-black/80 text-white rounded px-3 py-2 pointer-events-auto flex items-center gap-3">
         <button className="px-2" onClick={() => go(index - 1)} disabled={index === 0} aria-label="Previous frame">
           ‹ Prev
         </button>

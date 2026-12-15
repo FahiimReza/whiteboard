@@ -1,5 +1,6 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { summarizeChange, type BoardSnapshot, type ProposedChange } from "@/lib/aiChange";
+import { useFocusTrap } from "@/lib/useFocusTrap";
 
 export default function AiPreviewModal({
   proposed,
@@ -12,6 +13,8 @@ export default function AiPreviewModal({
   onAccept: () => void;
   onReject: () => void;
 }) {
+  const trapRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(trapRef, proposed != null);
   useEffect(() => {
     if (!proposed) return;
     const h = (e: KeyboardEvent) => {
@@ -31,7 +34,7 @@ export default function AiPreviewModal({
       aria-label="Preview AI change"
       onClick={onReject}
     >
-      <div className="wb-modal w-[36rem]" onClick={(e) => e.stopPropagation()}>
+      <div ref={trapRef} className="wb-modal w-[36rem]" onClick={(e) => e.stopPropagation()}>
         <div className="font-bold mb-1">Preview: {proposed.label}</div>
         <p className="text-sm text-gray-600 dark:text-gray-300 mb-2">
           {summarizeChange({ elementCount: before.elements.length, note: before.note }, proposed)}. Nothing has

@@ -1,7 +1,10 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { SHORTCUTS } from "@/lib/shortcuts";
+import { useFocusTrap } from "@/lib/useFocusTrap";
 
 export default function ShortcutsHelp({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const trapRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(trapRef, open);
   useEffect(() => {
     if (!open) return;
     const h = (e: KeyboardEvent) => {
@@ -14,7 +17,7 @@ export default function ShortcutsHelp({ open, onClose }: { open: boolean; onClos
   if (!open) return null;
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50" onClick={onClose} role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
-      <div className="wb-modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={trapRef} className="wb-modal" onClick={(e) => e.stopPropagation()}>
         <div className="font-bold mb-2">Keyboard shortcuts</div>
         <table className="w-full text-sm">
           <tbody>

@@ -75,13 +75,20 @@ Settings, theme & privacy
 - Settings: GPU layers / threads / context size, light/dark/system theme
   (app chrome and canvas), and a custom data folder (takes effect on next
   launch; the default folder keeps a pointer file)
-- Optional database encryption: passphrase-protected, encrypt-then-MAC
-  (PBKDF2-HMAC-SHA256, 100k iterations, per-file salt). The database is
-  decrypted in memory at launch and re-encrypted on clean exit, so at rest
-  on disk it is ciphertext — but a force-kill/crash leaves the *decrypted*
-  working copy in the data folder, because SQLite needs a live file while
-  running. Treat encryption as protection against a powered-off stolen
-  disk/laptop, not against someone with access to the running session
+- Optional database encryption (**basic protection**, custom scheme):
+  passphrase-protected, encrypt-then-MAC (PBKDF2-HMAC-SHA256, 100k
+  iterations, per-file salt). SQLCipher (`rusqlite/bundled-sqlcipher`) was
+  evaluated and does not build on the reference Windows setup (it needs an
+  OpenSSL SDK; the vendored-OpenSSL build needs a full Perl), so this
+  scheme is kept. Unlike a naive whole-file scheme, the decrypted database
+  is held **only in memory** while the app runs (SQLite deserialize) and
+  the encrypted file is rewritten on exit and at least every 30 seconds —
+  no plaintext copy is ever written to disk while encryption is on, even
+  after a crash (a crash can lose up to ~30 seconds of edits). A lost
+  passphrase is **unrecoverable**: export a ZIP backup before enabling.
+  Anyone who can use the unlocked app can disable encryption in Settings
+  without re-entering the passphrase, so this protects a powered-off
+  disk/laptop, not a running or unlocked session
 - First-run onboarding explains the one-time ~2.5 GB model download, its
   SHA-256 verification, and that everything else works offline without it
 - Accessibility: labelled controls throughout, focus-visible outlines,
