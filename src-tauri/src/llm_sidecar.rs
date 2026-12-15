@@ -20,6 +20,9 @@ pub struct Sidecar {
     pub child: Arc<Mutex<Option<Child>>>,
     pub port: u16,
     pub token: String,
+    /// PID file written at spawn so the next launch can reap an orphan
+    /// left behind by a force-killed parent (#19).
+    pub pid_path: Option<std::path::PathBuf>,
 }
 
 impl Drop for Sidecar {
@@ -36,6 +39,78 @@ impl Sidecar {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if let Some(p) = &self.pid_path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+pub const PID_FILE: &str = "llama-server.pid";
+
+pub fn parse_pid_file(content: &str) -> Option<u32> {
+    content.trim().parse::<u32>().ok().filter(|p| *p > 0)
+}
+
+/// True when `tasklist` output for a PID names a llama-server process.
+/// The name check prevents killing an unrelated process that reused a
+/// stale PID after a crash.
+pub fn is_llama_tasklist_output(output: &str) -> bool {
+    let lower = output.to_lowercase();
+    lower.contains("llama-server")
+}
+
+fn pid_is_llama(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let out = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output();
+        match out {
+            Ok(o) => is_llama_tasklist_output(&String::from_utf8_lossy(&o.stdout)),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let out = Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm="]).output();
+        match out {
+            Ok(o) => is_llama_tasklist_output(&String::from_utf8_lossy(&o.stdout)),
+            Err(_) => false,
+        }
+    }
+}
+
+fn force_kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).output();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill").args([pid.to_string()]).output();
+    }
+}
+
+/// Reap a sidecar orphaned by a force-killed previous run (#19). Checks
+/// the PID files in the resolved data dir and the default app-data dir;
+/// only kills PIDs that still belong to a llama-server process.
+pub fn cleanup_orphan(app: &AppHandle, data_dir: &std::path::Path) {
+    let mut candidates = vec![data_dir.join(PID_FILE)];
+    if let Ok(default_dir) = app.path().app_data_dir() {
+        let p = default_dir.join(PID_FILE);
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    for path in candidates {
+        let Ok(content) = std::fs::read_to_string(&path) else { continue };
+        if let Some(pid) = parse_pid_file(&content)
+            && pid_is_llama(pid)
+        {
+            eprintln!("whiteboard: killing orphaned llama-server pid {pid}");
+            force_kill_pid(pid);
+        }
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -170,7 +245,11 @@ pub fn spawn(app: AppHandle, port: u16, token: String, model: std::path::PathBuf
     }
     cmd.stdin(std::process::Stdio::null());
     let child = cmd.spawn().map_err(|e| format!("failed to start llama-server: {e}"))?;
-    let sc = Sidecar { child: Arc::new(Mutex::new(Some(child))), port, token: token.clone() };
+    let pid_path = app.path().app_data_dir().ok().map(|d| d.join(PID_FILE));
+    if let Some(p) = &pid_path {
+        let _ = std::fs::write(p, child.id().to_string());
+    }
+    let sc = Sidecar { child: Arc::new(Mutex::new(Some(child))), port, token: token.clone(), pid_path };
     let app2 = app.clone();
     let child_ref = sc.child.clone();
     std::thread::spawn(move || watchdog(app2, child_ref, port, token));
@@ -224,7 +303,10 @@ fn watchdog(app: AppHandle, child: Arc<Mutex<Option<Child>>>, port: u16, token: 
         match child_state(&child) {
             ChildState::Gone => return,
             ChildState::Exited(code) => {
-                emit_status(&app, "error", port, Some(format!("llama-server exited unexpectedly (code {})", code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into()))));
+                emit_status(&app, "error", port, Some(format!(
+                    "llama-server exited unexpectedly (code {}). Common causes: out of GPU/CPU memory (lower GPU layers or context in Settings), or the port was taken. See llama-server.log in the data folder.",
+                    code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into())
+                )));
                 return;
             }
             ChildState::Alive => {}
@@ -278,7 +360,7 @@ fn watchdog(app: AppHandle, child: Arc<Mutex<Option<Child>>>, port: u16, token: 
 }
 
 pub fn placeholder(port: u16, token: String) -> Sidecar {
-    Sidecar { child: Arc::new(Mutex::new(None)), port, token }
+    Sidecar { child: Arc::new(Mutex::new(None)), port, token, pid_path: None }
 }
 
 pub fn emit_status(app: &AppHandle, state: &str, port: u16, message: Option<String>) {
@@ -301,6 +383,18 @@ mod tests {
     #[test]
     fn free_port_nonzero() {
         assert_ne!(free_port(), 0);
+    }
+
+    #[test]
+    fn orphan_pid_parsing_and_name_check() {
+        assert_eq!(parse_pid_file("12345\n"), Some(12345));
+        assert_eq!(parse_pid_file("abc"), None);
+        assert_eq!(parse_pid_file("0"), None);
+        assert_eq!(parse_pid_file(""), None);
+        assert!(is_llama_tasklist_output("llama-server.exe 12345 Console 1 500,000 K"));
+        assert!(is_llama_tasklist_output("LLAMA-SERVER-X86_64-PC-WINDOWS-MSVC.EXE 1"));
+        assert!(!is_llama_tasklist_output("INFO: No tasks are running which match the specified criteria."));
+        assert!(!is_llama_tasklist_output("notepad.exe 999 Console"));
     }
 
     #[test]

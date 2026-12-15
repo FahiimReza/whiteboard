@@ -1,14 +1,27 @@
 import { invoke } from "@tauri-apps/api/core";
 
+async function llmEndpoint(): Promise<[number, string]> {
+  return invoke<[number, string]>("llm_info");
+}
+
+function unreachable(port: number, e: unknown): Error {
+  return new Error(
+    `Could not reach the local AI server on port ${port}. It may still be loading, or it failed to start — check the status pill (bottom right) and llama-server.log. (${String(e)})`,
+  );
+}
+
 /**
  * Call the local llama.cpp server with a JSON-schema-constrained prompt.
  * `schema` must be a strict JSON Schema (all properties required,
  * additionalProperties: false) — see lib/schemas.ts.
+ * Pass `signal` to cancel (#23); aborts surface as "AI request cancelled".
  */
-export async function llmComplete(prompt: string, schema: unknown): Promise<string> {
-  const [port, token] = await invoke<[number, string]>("llm_info");
+export async function llmComplete(prompt: string, schema: unknown, signal?: AbortSignal): Promise<string> {
+  const [port, token] = await llmEndpoint();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 300_000);
+  const onAbort = () => ctrl.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
   let res: Response;
   try {
     res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
@@ -23,9 +36,11 @@ export async function llmComplete(prompt: string, schema: unknown): Promise<stri
       signal: ctrl.signal,
     });
   } catch (e) {
-    throw new Error(`Could not reach local AI server on port ${port}. Is it still loading? (${String(e)})`);
+    if (signal?.aborted) throw new Error("AI request cancelled.");
+    throw unreachable(port, e);
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
   }
   if (!res.ok) {
     const body = await res.text().catch(() => "");
@@ -37,4 +52,73 @@ export async function llmComplete(prompt: string, schema: unknown): Promise<stri
     throw new Error("Local AI server returned no content");
   }
   return content;
+}
+
+/**
+ * Stream a plain chat completion token-by-token (#23).
+ * `onToken` receives the accumulated text so far. Aborting `signal`
+ * stops the request; the partial text accumulated is kept by the caller
+ * via onToken snapshots. Resolves with the full text.
+ */
+export async function llmStream(
+  prompt: string,
+  opts: { signal?: AbortSignal; onToken?: (accumulated: string) => void } = {},
+): Promise<string> {
+  const [port, token] = await llmEndpoint();
+  let res: Response;
+  try {
+    res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        model: "local",
+        messages: [{ role: "user", content: prompt }],
+        stream: true,
+        temperature: 0.3,
+      }),
+      signal: opts.signal,
+    });
+  } catch (e) {
+    if (opts.signal?.aborted) throw new Error("cancelled");
+    throw unreachable(port, e);
+  }
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`Local AI server returned ${res.status}: ${body.slice(0, 300)}`);
+  }
+  if (!res.body) throw new Error("Local AI server returned no streaming body");
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let accumulated = "";
+  let buffer = "";
+  for (;;) {
+    let chunk: ReadableStreamReadResult<Uint8Array>;
+    try {
+      chunk = await reader.read();
+    } catch (e) {
+      if (opts.signal?.aborted) throw new Error("cancelled");
+      throw e;
+    }
+    if (chunk.done) break;
+    buffer += decoder.decode(chunk.value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      const payload = trimmed.slice(5).trim();
+      if (payload === "[DONE]") continue;
+      try {
+        const json = JSON.parse(payload);
+        const delta: string | undefined = json?.choices?.[0]?.delta?.content;
+        if (typeof delta === "string" && delta) {
+          accumulated += delta;
+          opts.onToken?.(accumulated);
+        }
+      } catch {
+        // partial SSE line split across chunks; ignore and continue
+      }
+    }
+  }
+  return accumulated;
 }

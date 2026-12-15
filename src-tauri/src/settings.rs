@@ -1,16 +1,40 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+fn default_theme() -> String {
+    "system".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub ngl: i32,
     pub threads: i32,
     pub ctx: i32,
+    /// "light" | "dark" | "system" (#10/#27)
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// Optional custom data folder; None = Tauri app-data dir (#27).
+    #[serde(default)]
+    pub data_dir: Option<String>,
+    /// Hex-encoded encryption salt (#18); None = encryption disabled.
+    #[serde(default)]
+    pub enc_salt: Option<String>,
+    /// Hex-encoded passphrase verifier (#18); never key material itself.
+    #[serde(default)]
+    pub enc_verifier: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { ngl: crate::hardware::choose_ngl(), threads: 0, ctx: 8192 }
+        Settings {
+            ngl: crate::hardware::choose_ngl(),
+            threads: 0,
+            ctx: 8192,
+            theme: default_theme(),
+            data_dir: None,
+            enc_salt: None,
+            enc_verifier: None,
+        }
     }
 }
 
@@ -19,6 +43,14 @@ impl Settings {
         self.ngl = self.ngl.clamp(0, 999);
         self.threads = self.threads.clamp(0, 64);
         self.ctx = self.ctx.clamp(512, 131072);
+        if !matches!(self.theme.as_str(), "light" | "dark" | "system") {
+            self.theme = default_theme();
+        }
+        if let Some(d) = &self.data_dir {
+            if d.trim().is_empty() {
+                self.data_dir = None;
+            }
+        }
         self
     }
 }
@@ -53,14 +85,17 @@ mod tests {
 
     #[test]
     fn clamped_bounds() {
-        let s = Settings { ngl: 5000, threads: -3, ctx: 10 }.clamped();
+        let s = Settings { ngl: 5000, threads: -3, ctx: 10, theme: "bogus".into(), data_dir: Some("  ".into()), enc_salt: Some("00".into()), enc_verifier: None }.clamped();
         assert_eq!(s.ngl, 999);
         assert_eq!(s.threads, 0);
         assert_eq!(s.ctx, 512);
-        let s = Settings { ngl: -1, threads: 100, ctx: 999_999 }.clamped();
+        assert_eq!(s.theme, "system");
+        assert_eq!(s.data_dir, None);
+        let s = Settings { ngl: -1, threads: 100, ctx: 999_999, theme: "dark".into(), data_dir: None, enc_salt: None, enc_verifier: None }.clamped();
         assert_eq!(s.ngl, 0);
         assert_eq!(s.threads, 64);
         assert_eq!(s.ctx, 131072);
+        assert_eq!(s.theme, "dark");
     }
 
     #[test]
@@ -69,12 +104,20 @@ mod tests {
         // missing file -> defaults
         let d = load(&dir);
         assert_eq!(d.ctx, 8192);
-        let s = Settings { ngl: 42, threads: 8, ctx: 4096 };
+        assert_eq!(d.theme, "system");
+        let s = Settings { ngl: 42, threads: 8, ctx: 4096, theme: "light".into(), data_dir: Some("C:\\data".into()), enc_salt: None, enc_verifier: None };
         save(&dir, &s).unwrap();
         let loaded = load(&dir);
         assert_eq!(loaded.ngl, 42);
         assert_eq!(loaded.threads, 8);
         assert_eq!(loaded.ctx, 4096);
+        assert_eq!(loaded.theme, "light");
+        assert_eq!(loaded.data_dir.as_deref(), Some("C:\\data"));
+        // legacy settings.json without new fields still loads
+        std::fs::write(settings_path(&dir), r#"{"ngl":1,"threads":2,"ctx":2048}"#).unwrap();
+        let legacy = load(&dir);
+        assert_eq!(legacy.ctx, 2048);
+        assert_eq!(legacy.theme, "system");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

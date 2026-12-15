@@ -1,3 +1,50 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where(.dark, .dark *));
+
 html, body, #root { height: 100%; margin: 0; }
+
+html.dark body { background: #171717; color: #f5f5f5; }
+
+/* Shared small toolbar button (canvas inserts). */
+.wb-btn {
+  @apply border rounded px-2 py-1 text-xs bg-white shadow-sm;
+}
+.dark .wb-btn { @apply bg-neutral-800 text-neutral-100 border-neutral-600; }
+
+/* Shared modal card. */
+.wb-modal {
+  @apply bg-white dark:bg-neutral-900 dark:text-neutral-100 rounded p-4 w-96 max-w-[92vw] shadow-xl;
+}
+
+/* Dark surfaces for legacy light-only utilities (#10). Specificity of
+   `.dark aside` etc. beats single-class bg-white utilities. */
+.dark aside { background: #1c1c1c; color: #f5f5f5; border-color: #404040; }
+.dark input, .dark textarea, .dark select {
+  background: #262626; color: #f5f5f5; border-color: #525252;
+}
+.dark button.border { border-color: #525252; }
+.dark .hover\:bg-gray-100:hover { background: #333; }
+
+/* Markdown preview (#11): tables, code, task lists. */
+.wb-md table { border-collapse: collapse; margin: 0.5em 0; font-size: 0.85em; }
+.wb-md th, .wb-md td { border: 1px solid #9ca3af; padding: 0.25em 0.5em; }
+.wb-md th { background: rgba(128,128,128,0.18); }
+.wb-md code { background: rgba(128,128,128,0.2); padding: 0.1em 0.3em; border-radius: 3px; font-size: 0.9em; }
+.wb-md pre { background: #1f2430; color: #e5e7eb; padding: 0.6em; border-radius: 6px; overflow: auto; }
+.wb-md pre code { background: transparent; padding: 0; }
+.wb-md ul { list-style: disc; padding-left: 1.4em; }
+.wb-md ol { list-style: decimal; padding-left: 1.4em; }
+.wb-md h1, .wb-md h2, .wb-md h3 { font-weight: 700; margin: 0.6em 0 0.3em; }
+.wb-md h1 { font-size: 1.3em; } .wb-md h2 { font-size: 1.18em; } .wb-md h3 { font-size: 1.08em; }
+.wb-md a { color: #2563eb; text-decoration: underline; }
+.dark .wb-md a { color: #93c5fd; }
+.wb-md input[type="checkbox"] { margin-right: 0.4em; accent-color: #2563eb; }
+.wb-md blockquote { border-left: 3px solid #9ca3af; padding-left: 0.7em; margin-left: 0; color: inherit; opacity: 0.85; }
+
+/* Visible keyboard focus everywhere (#29). */
+:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+.dark :focus-visible { outline-color: #93c5fd; }

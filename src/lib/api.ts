@@ -1,7 +1,20 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type Board = { id: number; name: string };
-export type Settings = { ngl: number; threads: number; ctx: number };
+export type Board = { id: number; name: string; tags?: string[]; deleted_at?: number | null };
+export type SearchHit = { board_id: number; name: string; snippet: string };
+export type NoteText = { board_id: number; name: string; content: string; tags: string[] };
+export type HistoryEntry = { id: number; board_id: number; created_at: number; label: string; canvas_bytes: number; note_chars: number };
+export type HistorySnapshot = { id: number; board_id: number; created_at: number; label: string; canvas_json: string; note_text: string };
+export type Settings = {
+  ngl: number;
+  threads: number;
+  ctx: number;
+  theme: string;
+  data_dir: string | null;
+  enc_salt?: string | null;
+  enc_verifier?: string | null;
+};
+export type ModelInfo = { path: string; exists: boolean; file: string };
 export type SaveSettingsResult = { settings: Settings; restart_error: string | null };
 
 export const api = {
@@ -9,13 +22,27 @@ export const api = {
   createBoard: (name: string) => invoke<Board>("create_board", { name }),
   renameBoard: (id: number, name: string) => invoke<void>("rename_board", { id, name }),
   deleteBoard: (id: number) => invoke<void>("delete_board", { id }),
+  trashBoard: (id: number) => invoke<void>("trash_board", { id }),
+  restoreBoard: (id: number) => invoke<void>("restore_board", { id }),
+  listTrash: () => invoke<Board[]>("list_trash"),
+  setBoardTags: (id: number, tags: string[]) => invoke<string[]>("set_board_tags", { id, tags }),
+  listNoteTexts: () => invoke<NoteText[]>("list_note_texts"),
+  createSnapshot: (boardId: number, label: string) => invoke<number>("create_snapshot", { boardId, label }),
+  listHistory: (boardId: number) => invoke<HistoryEntry[]>("list_history", { boardId }),
+  getHistory: (id: number) => invoke<HistorySnapshot>("get_history", { id }),
+  restoreHistory: (id: number) => invoke<number>("restore_history", { id }),
   getCanvas: (boardId: number) => invoke<string | null>("get_canvas", { boardId }),
   saveCanvas: (boardId: number, json: string) => invoke<void>("save_canvas", { boardId, json }),
   getNote: (boardId: number) => invoke<string>("get_note", { boardId }),
   saveNote: (boardId: number, content: string) => invoke<void>("save_note", { boardId, content }),
-  search: (query: string) => invoke<[number, string][]>("search", { query }),
+  search: (query: string) => invoke<SearchHit[]>("search", { query }),
   modelExists: () => invoke<boolean>("model_exists"),
+  modelInfo: () => invoke<ModelInfo>("model_info"),
   downloadModel: () => invoke<void>("download_model"),
   getSettings: () => invoke<Settings>("get_settings"),
+  dbLocked: () => invoke<boolean>("db_locked"),
+  unlockDatabase: (passphrase: string) => invoke<void>("unlock_database", { passphrase }),
+  setEncryption: (passphrase: string) => invoke<Settings>("set_encryption", { passphrase }),
+  disableEncryption: () => invoke<Settings>("disable_encryption"),
   saveSettings: (settings: Settings) => invoke<SaveSettingsResult>("save_settings", { settings }),
 };

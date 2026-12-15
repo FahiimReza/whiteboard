@@ -13,10 +13,12 @@ export default function AiCommandPalette({
   open,
   onClose,
   onAction,
+  onStop,
 }: {
   open: boolean;
   onClose: () => void;
   onAction: (a: AiActionId) => Promise<void>;
+  onStop?: () => void;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -49,7 +51,7 @@ export default function AiCommandPalette({
 
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50" onClick={onClose}>
-      <div className="bg-white rounded p-4 w-96" onClick={(e) => e.stopPropagation()}>
+      <div className="wb-modal" onClick={(e) => e.stopPropagation()}>
         <div className="font-bold mb-2">AI Actions</div>
         {ACTIONS.map((a) => (
           <button
@@ -63,6 +65,11 @@ export default function AiCommandPalette({
           </button>
         ))}
         {error && <div className="mt-2 text-sm text-red-600 break-words">{error}</div>}
+        {busy && onStop && (
+          <button className="mt-2 border border-red-400 text-red-600 rounded px-2 py-1 text-sm" onClick={onStop}>
+            ■ Stop generation
+          </button>
+        )}
         <button className="mt-2 text-sm text-gray-500" onClick={onClose} disabled={busy !== null}>
           Close (Esc)
         </button>

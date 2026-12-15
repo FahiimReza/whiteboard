@@ -1,17 +1,52 @@
 import { useEffect, useState, useCallback, useRef, Component, type ReactNode } from "react";
-import { Excalidraw, convertToExcalidrawElements } from "@excalidraw/excalidraw";
+import { Excalidraw, convertToExcalidrawElements, exportToBlob, exportToSvg } from "@excalidraw/excalidraw";
 import "@excalidraw/excalidraw/index.css";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import NotePreview from "@/components/NotePreview";
+import { toggleCheckbox } from "@/lib/markdown";
 import { useBoardStore } from "@/store/useBoardStore";
-import { api } from "@/lib/api";
+import { api, type NoteText, type SearchHit } from "@/lib/api";
 import { clusterElements, generateFlowchart, rewriteNote, summarizeText, type CanvasTextItem } from "@/lib/aiActions";
+import {
+  boundArrowSkeleton,
+  frameSkeleton,
+  linkBoundElements,
+  nextUid,
+  parseCanvas,
+  sanitizeId,
+  serializeCanvas,
+  stickySkeleton,
+} from "@/lib/canvasElements";
 import AiCommandPalette, { type AiActionId } from "@/components/AiCommandPalette";
 import ModelDownload from "@/components/ModelDownload";
 import SettingsModal from "@/components/SettingsModal";
 import StatusPill from "@/components/StatusPill";
-
-type SearchHit = { id: number; name: string };
+import TemplatesModal from "@/components/TemplatesModal";
+import PresentationMode from "@/components/PresentationMode";
+import AiPreviewModal from "@/components/AiPreviewModal";
+import ShortcutsHelp from "@/components/ShortcutsHelp";
+import QuickCapture from "@/components/QuickCapture";
+import BacklinksPanel from "@/components/BacklinksPanel";
+import TrashModal from "@/components/TrashModal";
+import HistoryModal from "@/components/HistoryModal";
+import AskPanel from "@/components/AskPanel";
+import OnboardingModal from "@/components/OnboardingModal";
+import PerfModal from "@/components/PerfModal";
+import UnlockModal from "@/components/UnlockModal";
+import { extractHashtags } from "@/lib/backlinks";
+import {
+  boardToMarkdown,
+  buildBackup,
+  parseBackup,
+  parseImportedMarkdown,
+  serializeBackup,
+  type Backup,
+  type BackupBoard,
+} from "@/lib/backup";
+import { isHelpChord, isQuickCaptureChord } from "@/lib/shortcuts";
+import { darkClassFor, normalizeTheme, resolveTheme, type ResolvedTheme, type ThemeSetting } from "@/lib/theme";
+import { UndoStack, type BoardSnapshot, type ProposedChange } from "@/lib/aiChange";
+import { downloadBlob, downloadText, fitRect, safeFilename } from "@/lib/exportBoard";
+import { TEMPLATE_LABELS, templateSkeletons, type TemplateId } from "@/lib/canvasElements";
 
 class CanvasErrorBoundary extends Component<{ boardId: number; children: ReactNode }, { error: string }> {
   state = { error: "" };
@@ -36,16 +71,39 @@ class CanvasErrorBoundary extends Component<{ boardId: number; children: ReactNo
 }
 
 export default function App() {
-  const { boards, activeId, loading, load, create, rename, remove, setActive } = useBoardStore();
+  const { boards, trash, activeId, loading, load, create, rename, remove, loadTrash, restore, permanentDelete, setTags, setActive } = useBoardStore();
   const [canvasData, setCanvasData] = useState<any>(null);
   const [loadedFor, setLoadedFor] = useState<number | null>(null);
   const [note, setNote] = useState("");
   const [drawerOpen, setDrawerOpen] = useState(true);
-  const [preview, setPreview] = useState(false);
+  const [noteMode, setNoteMode] = useState<"edit" | "split" | "preview">("split");
   const [saved, setSaved] = useState(false);
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [presentationOpen, setPresentationOpen] = useState(false);
+  const [aiPreview, setAiPreview] = useState<{ proposed: ProposedChange; before: BoardSnapshot } | null>(null);
+  const [undoTick, setUndoTick] = useState(0);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [captureOpen, setCaptureOpen] = useState(false);
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [boardReloadTick, setBoardReloadTick] = useState(0);
+  const [tagFilter, setTagFilter] = useState("");
+  const [tagDraft, setTagDraft] = useState("");
+  const [allNotes, setAllNotes] = useState<NoteText[]>([]);
+  const [backupMsg, setBackupMsg] = useState("");
+  const [dbLockedState, setDbLockedState] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [perfOpen, setPerfOpen] = useState(false);
+  const [startupMs, setStartupMs] = useState<number | null>(null);
+  const [themeSetting, setThemeSetting] = useState<ThemeSetting>("system");
+  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>("light");
+  const undoStackRef = useRef(new UndoStack());
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const [askOpen, setAskOpen] = useState(false);
+  const [pendingTemplate, setPendingTemplate] = useState<{ boardId: number; template: TemplateId } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [error, setError] = useState("");
 
@@ -69,21 +127,65 @@ export default function App() {
     savedTimer.current = setTimeout(() => setSaved(false), 1200);
   }, []);
 
+  // (Global shortcuts are registered in an effect below, after flushPending.)
+
   useEffect(() => {
-    const h = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setPaletteOpen(true);
-      }
-    };
-    window.addEventListener("keydown", h);
-    return () => window.removeEventListener("keydown", h);
+    // Encrypted DB (#18): stay locked until the passphrase unlock succeeds.
+    api
+      .dbLocked()
+      .then((locked) => {
+        if (locked) {
+          setDbLockedState(true);
+          return undefined;
+        }
+        return load();
+      })
+      .catch(showError);
+    // load once on mount (stable zustand actions)
+    // deps intentionally scoped (see comment above)
+  }, []);
+
+  // First-run onboarding (#28): show once when no model is downloaded.
+  useEffect(() => {
+    if (localStorage.getItem("wb_onboarded") === "1") return;
+    api
+      .modelExists()
+      .then((exists) => {
+        if (exists) {
+          localStorage.setItem("wb_onboarded", "1");
+        } else {
+          setOnboardingOpen(true);
+        }
+      })
+      .catch(() => setOnboardingOpen(true));
+  }, []);
+
+  const dismissOnboarding = useCallback(() => {
+    localStorage.setItem("wb_onboarded", "1");
+    setOnboardingOpen(false);
+  }, []);
+
+  // Theme (#10): persisted in settings.json; fall back to system in browser dev.
+  useEffect(() => {
+    api
+      .getSettings()
+      .then((s) => setThemeSetting(normalizeTheme(s.theme)))
+      .catch(() => setThemeSetting(normalizeTheme(localStorage.getItem("wb-theme"))));
   }, []);
 
   useEffect(() => {
-    load().catch(showError);
-    // load once on mount (stable zustand actions)
-  }, []);
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      const resolved = resolveTheme(themeSetting, mq.matches);
+      setResolvedTheme(resolved);
+      document.documentElement.classList.toggle("dark", resolved === "dark");
+      document.documentElement.className = darkClassFor(resolved);
+      localStorage.setItem("wb-theme", themeSetting);
+    };
+    apply();
+    mq.addEventListener?.("change", apply);
+    return () => mq.removeEventListener?.("change", apply);
+  }, [themeSetting]);
 
   // Flush any pending debounced saves (for the board being left).
   const flushPending = useCallback(async () => {
@@ -103,6 +205,41 @@ export default function App() {
   }, [flashSaved, showError]);
 
   useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      if (isQuickCaptureChord(e)) {
+        e.preventDefault();
+        setCaptureOpen(true);
+      } else if (isHelpChord(e)) {
+        e.preventDefault();
+        setHelpOpen(true);
+      } else if (e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen(true);
+      } else if (e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void flushPending().catch(showError);
+      } else if (e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        setPresentationOpen(true);
+      }
+    };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [flushPending, showError]);
+
+  const handleQuickCapture = useCallback(
+    async (title: string, body: string) => {
+      await flushPending();
+      const b = await create(title);
+      if (body) await api.saveNote(b.id, body);
+      setHits([]);
+    },
+    [create, flushPending],
+  );
+
+  useEffect(() => {
     activeIdRef.current = activeId;
     if (activeId == null) {
       setLoadedFor(null);
@@ -120,14 +257,12 @@ export default function App() {
         let parsed: any = null;
         if (json) {
           try {
-            const raw = JSON.parse(json);
+            const restored = parseCanvas(json);
             // Never restore appState: it contains a Map (collaborators)
             // that JSON round-trips to a plain object and crashes
-            // Excalidraw on load. Only elements/files are safe to restore.
-            parsed = {
-              elements: Array.isArray(raw?.elements) ? raw.elements : [],
-              files: raw?.files ?? undefined,
-            };
+            // Excalidraw on load. Elements and embedded image `files`
+            // are safe (and required) to restore.
+            parsed = { elements: restored.elements, files: restored.files };
           } catch {
             showError("Saved canvas for this board is corrupt; starting from an empty canvas.");
           }
@@ -139,6 +274,7 @@ export default function App() {
         elementsRef.current = parsed?.elements ?? [];
         loadedForRef.current = activeId;
         setLoadedFor(activeId);
+        setStartupMs((prev) => prev ?? performance.now());
       } catch (e) {
         if (!cancelled) {
           showError(e);
@@ -150,15 +286,18 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeId, showError]);
+    // boardReloadTick forces a reload after history restore (#15)
+    // deps intentionally scoped (see comment above)
+  }, [activeId, showError, boardReloadTick]);
 
   const scheduleSaveCanvas = useCallback(
-    (elements: any) => {
+    (elements: any, files?: any) => {
       const boardId = activeIdRef.current;
       if (boardId == null || loadedForRef.current !== boardId) return;
-      // Persist elements only — appState holds non-serializable values
-      // (e.g. collaborators Map) that crash Excalidraw when restored.
-      pendingCanvas.current = { boardId, json: JSON.stringify({ elements }) };
+      // Persist elements + image files — appState holds non-serializable
+      // values (e.g. collaborators Map) that crash Excalidraw when restored.
+      // Omitting `files` silently loses embedded images on reload (#4).
+      pendingCanvas.current = { boardId, json: serializeCanvas(elements, files) };
       if (saveTimer.current) clearTimeout(saveTimer.current);
       saveTimer.current = setTimeout(async () => {
         const p = pendingCanvas.current;
@@ -199,23 +338,58 @@ export default function App() {
 
   const selectBoard = (id: number) => {
     if (id === activeIdRef.current) return;
+    undoStackRef.current.clear();
+    setUndoTick((t) => t + 1);
     void flushPending().finally(() => {
       setHits([]);
       setActive(id);
     });
   };
 
+  const navigateToBoardName = useCallback(
+    (name: string) => {
+      const target = boards.find((b) => b.name.toLowerCase() === name.trim().toLowerCase());
+      if (!target) {
+        showError(`No board named "${name}" to open. Create it or fix the [[link]].`);
+        return;
+      }
+      selectBoard(target.id);
+    },
+    // selectBoard is stable enough (uses refs + zustand setter)
+    // deps intentionally scoped (see comment above)
+    [boards, showError],
+  );
+
   const doSearch = async () => {
     const q = query.trim();
     if (!q) return;
     try {
       const res = await api.search(q);
-      setHits(res.map(([id, name]) => ({ id, name })));
+      setHits(res);
       if (!res.length) showError(`No boards match "${q}"`);
     } catch (e) {
       showError(e);
     }
   };
+
+  const refreshNotesMeta = useCallback(async () => {
+    try {
+      setAllNotes(await api.listNoteTexts());
+    } catch {
+      // backlinks/tags panel simply stays stale until next refresh
+    }
+  }, []);
+
+  // Refresh wikilink/tag metadata after board switches and note edits (#12/#13).
+  useEffect(() => {
+    if (loadedFor == null) return;
+    const t = setTimeout(() => void refreshNotesMeta(), 700);
+    return () => clearTimeout(t);
+  }, [loadedFor, note, refreshNotesMeta]);
+
+  useEffect(() => {
+    void loadTrash().catch(() => undefined);
+  }, [loadTrash]);
 
   const canvasTextItems = (): CanvasTextItem[] =>
     elementsRef.current
@@ -230,13 +404,219 @@ export default function App() {
     await flushPending();
   };
 
+  const insertSkeletons = useCallback((skeletons: any[]) => {
+    const apiObj = apiRef.current;
+    if (!apiObj) throw new Error("Canvas is not ready yet");
+    const els = linkBoundElements(convertToExcalidrawElements(skeletons, { regenerateIds: false }) as any[]);
+    apiObj.updateScene({ elements: [...elementsRef.current, ...els] });
+    apiObj.scrollToContent();
+  }, []);
+
+  // Apply a just-created board's template once its (empty) canvas is loaded.
+  useEffect(() => {
+    if (!pendingTemplate || activeId !== pendingTemplate.boardId || loadedFor !== activeId) return;
+    if (!apiRef.current) return;
+    try {
+      insertSkeletons(templateSkeletons(pendingTemplate.template, nextUid()));
+    } catch (e) {
+      showError(e);
+    }
+    setPendingTemplate(null);
+  }, [pendingTemplate, activeId, loadedFor, insertSkeletons, showError]);
+
+  const insertSticky = useCallback(() => {
+    try {
+      const uid = nextUid();
+      insertSkeletons([stickySkeleton(120, 120, "New sticky", `sticky-${uid}`)]);
+    } catch (e) {
+      showError(e);
+    }
+  }, [insertSkeletons, showError]);
+
+  const insertFrame = useCallback(() => {
+    try {
+      const uid = nextUid();
+      insertSkeletons([frameSkeleton(100, 100, 800, 600, "Section", `frame-${uid}`)]);
+    } catch (e) {
+      showError(e);
+    }
+  }, [insertSkeletons, showError]);
+
+  // Image embed (#4): read as data URL, register with Excalidraw's file
+  // store; onChange then persists it inside the canvas JSON in SQLite.
+  // Paste and drag-and-drop onto the canvas are handled by Excalidraw itself.
+  const insertImageFile = useCallback(
+    async (file: File) => {
+      const apiObj = apiRef.current;
+      if (!apiObj) throw new Error("Canvas is not ready yet");
+      if (!file.type.startsWith("image/")) throw new Error("That file is not an image.");
+      const dataURL = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error("Could not read that image file."));
+        reader.readAsDataURL(file);
+      });
+      const uid = nextUid();
+      const fileId = `img-${uid}`;
+      apiObj.addFiles([{ id: fileId, mimeType: file.type, created: Date.now(), dataURL }]);
+      const els = convertToExcalidrawElements(
+        [{ type: "image", id: `image-${uid}`, fileId, status: "saved", x: 120, y: 120, width: 320, height: 240 } as any],
+        { regenerateIds: false },
+      );
+      apiObj.updateScene({ elements: [...elementsRef.current, ...(els as any[])] });
+      apiObj.scrollToContent();
+    },
+    [],
+  );
+
+  const boardName = useCallback(
+    () => boards.find((b) => b.id === activeIdRef.current)?.name ?? "board",
+    [boards],
+  );
+
+  const exportScene = useCallback(async (kind: "png" | "svg" | "pdf") => {
+    const live = elementsRef.current.filter((el: any) => !el.isDeleted);
+    if (!live.length) throw new Error("Canvas is empty — nothing to export.");
+    const files = apiRef.current?.getFiles?.() ?? {};
+    const name = boardName();
+    if (kind === "svg") {
+      const svg = await exportToSvg({
+        elements: elementsRef.current as any,
+        appState: { exportBackground: true },
+        files,
+      });
+      downloadText(new XMLSerializer().serializeToString(svg), safeFilename(name, "svg"), "image/svg+xml;charset=utf-8");
+      return;
+    }
+    const blob = await exportToBlob({
+      elements: elementsRef.current as any,
+      appState: { exportBackground: true },
+      files,
+      mimeType: "image/png",
+    });
+    if (kind === "png") {
+      downloadBlob(blob, safeFilename(name, "png"));
+      return;
+    }
+    // PDF: render PNG on a landscape A4 page (jsPDF, MIT, lazy-loaded).
+    const { jsPDF } = await import("jspdf");
+    const dataURL = await new Promise<string>((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result));
+      r.onerror = () => reject(new Error("Could not render the board for PDF export."));
+      r.readAsDataURL(blob);
+    });
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = () => reject(new Error("Could not render the board image."));
+      im.src = dataURL;
+    });
+    const doc = new jsPDF({ orientation: "landscape", unit: "pt", format: "a4" });
+    const pageW = doc.internal.pageSize.getWidth();
+    const pageH = doc.internal.pageSize.getHeight();
+    const rect = fitRect(pageW, pageH, img.width, img.height);
+    doc.addImage(dataURL, "PNG", rect.x, rect.y, rect.w, rect.h);
+    doc.save(safeFilename(name, "pdf"));
+  }, [boardName]);
+
+  const collectBackup = useCallback(async (): Promise<Backup> => {
+    await flushPending();
+    const out: BackupBoard[] = [];
+    for (const b of boards) {
+      const canvasJson = await api.getCanvas(b.id);
+      const parsed = parseCanvas(canvasJson);
+      out.push({
+        name: b.name,
+        tags: b.tags ?? [],
+        canvas: canvasJson ? { elements: parsed.elements, files: parsed.files as any } : null,
+        note: await api.getNote(b.id),
+      });
+    }
+    return buildBackup(out);
+  }, [boards, flushPending]);
+
+  const exportBackupJson = useCallback(async () => {
+    const backup = await collectBackup();
+    downloadText(serializeBackup(backup), safeFilename(`whiteboard-backup-${new Date().toISOString().slice(0, 10)}`, "json"), "application/json;charset=utf-8");
+    setBackupMsg(`Exported backup with ${backup.boards.length} board(s) as JSON.`);
+  }, [collectBackup]);
+
+  const exportBackupZip = useCallback(async () => {
+    const backup = await collectBackup();
+    const { default: JSZip } = await import("jszip");
+    const zip = new JSZip();
+    zip.file("backup.json", serializeBackup(backup));
+    backup.boards.forEach((b, i) => {
+      zip.file(`notes/${String(i + 1).padStart(2, "0")}-${safeFilename(b.name, "md")}`, boardToMarkdown(b));
+    });
+    zip.file("README.txt", "whiteboard backup\n\nbackup.json restores canvas, notes and tags.\nnotes/*.md are readable copies.\nImport via sidebar Import button.\n");
+    const blob = await zip.generateAsync({ type: "blob" });
+    downloadBlob(blob, safeFilename(`whiteboard-backup-${new Date().toISOString().slice(0, 10)}`, "zip"));
+    setBackupMsg(`Exported backup with ${backup.boards.length} board(s) as ZIP.`);
+  }, [collectBackup]);
+
+  const exportActiveMarkdown = useCallback(async () => {
+    if (activeIdRef.current == null) throw new Error("No board selected.");
+    await flushPending();
+    const b = boards.find((x) => x.id === activeIdRef.current);
+    if (!b) throw new Error("No board selected.");
+    downloadText(boardToMarkdown({ name: b.name, tags: b.tags ?? [], note }), safeFilename(b.name, "md"), "text/markdown;charset=utf-8");
+  }, [boards, flushPending, note]);
+
+  const applyBackup = useCallback(
+    async (backup: Backup) => {
+      await flushPending();
+      for (const board of backup.boards) {
+        const created = await api.createBoard(board.name);
+        if (board.tags.length) await api.setBoardTags(created.id, board.tags);
+        if (board.canvas) {
+          await api.saveCanvas(created.id, serializeCanvas(board.canvas.elements, board.canvas.files));
+        }
+        if (board.note) await api.saveNote(created.id, board.note);
+      }
+      await load();
+      await refreshNotesMeta();
+      setBackupMsg(`Imported ${backup.boards.length} board(s).`);
+    },
+    [flushPending, load, refreshNotesMeta],
+  );
+
+  const importFile = useCallback(
+    async (file: File) => {
+      setBackupMsg("");
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith(".zip")) {
+        const { default: JSZip } = await import("jszip");
+        const zip = await JSZip.loadAsync(file);
+        const entry = zip.file("backup.json");
+        if (!entry) throw new Error("This ZIP has no backup.json at its root — is it a whiteboard backup?");
+        await applyBackup(parseBackup(await entry.async("string")));
+      } else if (lower.endsWith(".json")) {
+        await applyBackup(parseBackup(await file.text()));
+      } else if (lower.endsWith(".md") || lower.endsWith(".markdown") || file.type.startsWith("text/")) {
+        const { title, body, tags } = parseImportedMarkdown(await file.text(), file.name);
+        await flushPending();
+        const created = await api.createBoard(title);
+        if (tags.length) await api.setBoardTags(created.id, tags);
+        if (body) await api.saveNote(created.id, body);
+        await load();
+        await refreshNotesMeta();
+        setBackupMsg(`Imported markdown note "${title}".`);
+      } else {
+        throw new Error("Unsupported file — choose a .zip or .json whiteboard backup, or a .md note.");
+      }
+    },
+    [applyBackup, flushPending, load, refreshNotesMeta],
+  );
+
   const handleAiAction = async (action: AiActionId) => {
     const apiObj = apiRef.current;
     if (!apiObj) throw new Error("Canvas is not ready yet");
     if (action === "cluster") {
       const items = canvasTextItems();
       if (!items.length) throw new Error("No text elements on the canvas to cluster. Add some text first.");
-      const result = await clusterElements(items);
+      const result = await clusterElements(items, aiAbortRef.current?.signal);
       if (!result.clusters.length) throw new Error("AI returned no clusters");
       const byId = new Map(elementsRef.current.map((el: any) => [el.id, el]));
       const pos = new Map<string, { x: number; y: number }>();
@@ -261,62 +641,168 @@ export default function App() {
         pos.has(el.id) ? { ...el, ...pos.get(el.id) } : el,
       );
       const headerEls = convertToExcalidrawElements(headers as any, { regenerateIds: true });
-      apiObj.updateScene({ elements: [...moved, ...headerEls] });
-      return;
+      return {
+        label: "Cluster & Organize",
+        elements: [...moved, ...headerEls],
+        summary: `Move ${items.length} text items into ${result.clusters.length} topic groups`,
+      };
     }
     if (action === "flowchart") {
       const source = [note.trim(), canvasTextItems().map((i) => i.text).join("\n")].filter(Boolean).join("\n\n");
       if (!source) throw new Error("Nothing to draw a flowchart from. Add a note or canvas text first.");
-      const fc = await generateFlowchart(source);
+      const fc = await generateFlowchart(source, aiAbortRef.current?.signal);
       if (!fc.nodes.length) throw new Error("AI returned no flowchart nodes");
       const W = 220, H = 80;
-      const at = new Map<string, { x: number; y: number }>();
+      const uid = nextUid();
+      const rects: { id: string; x: number; y: number; width: number; height: number }[] = [];
       const skeletons: any[] = [];
       fc.nodes.forEach((node, i) => {
+        const id = `fc-${uid}-${sanitizeId(node.id, `node-${i}`)}`;
         const x = 100 + (i % 3) * 290;
         const y = 100 + Math.floor(i / 3) * 170;
-        at.set(node.id, { x, y });
-        skeletons.push({ type: "rectangle", x, y, width: W, height: H, label: { text: node.label } });
+        rects.push({ id, x, y, width: W, height: H });
+        skeletons.push({ type: "rectangle", id, x, y, width: W, height: H, label: { text: node.label } });
       });
+      const idByNodeId = new Map(fc.nodes.map((n, i) => [n.id, rects[i].id]));
+      const seenArrows = new Set<string>();
       for (const edge of fc.edges) {
-        const a = at.get(edge.from);
-        const b = at.get(edge.to);
-        if (!a || !b) continue;
-        skeletons.push({
-          type: "arrow",
-          x: a.x + W,
-          y: a.y + H / 2,
-          points: [[0, 0], [b.x - (a.x + W), b.y + H / 2 - (a.y + H / 2)]],
-          endArrowhead: "arrow",
-        });
+        const fromId = idByNodeId.get(edge.from);
+        const toId = idByNodeId.get(edge.to);
+        const a = rects.find((r) => r.id === fromId);
+        const b = rects.find((r) => r.id === toId);
+        if (!a || !b || `${a.id}->${b.id}` === `${b.id}->${a.id}`) continue;
+        const key = `${a.id}->${b.id}`;
+        if (seenArrows.has(key)) continue;
+        seenArrows.add(key);
+        skeletons.push(boundArrowSkeleton(a, b, `fc-${uid}-arrow-${seenArrows.size}`));
       }
-      const els = convertToExcalidrawElements(skeletons, { regenerateIds: true });
-      apiObj.updateScene({ elements: [...elementsRef.current, ...els] });
-      apiObj.scrollToContent();
-      return;
+      const els = linkBoundElements(
+        convertToExcalidrawElements(skeletons, { regenerateIds: false }) as any[],
+      );
+      return {
+        label: "Generate Flowchart",
+        elements: [...elementsRef.current, ...els],
+        summary: `Add flowchart with ${fc.nodes.length} nodes and ${seenArrows.size} connectors`,
+      };
     }
     if (action === "summarize") {
       const source = [note.trim(), canvasTextItems().map((i) => i.text).join("\n")].filter(Boolean).join("\n\n");
       if (!source) throw new Error("Nothing to summarize. Add a note or canvas text first.");
-      const result = await summarizeText(source);
+      const result = await summarizeText(source, aiAbortRef.current?.signal);
       const section =
         `\n\n## Summary\n\n${result.summary}` +
         (result.tasks.length ? `\n\n### Tasks\n\n${result.tasks.map((t) => `- [ ] ${t}`).join("\n")}` : "");
-      await saveNoteNow(note + section);
-      return;
+      return {
+        label: "Summarize & Extract Tasks",
+        note: note + section,
+        summary: `Append summary${result.tasks.length ? ` with ${result.tasks.length} tasks` : ""} to the note`,
+      };
     }
     // rewrite
     if (!note.trim()) throw new Error("The note is empty — write something first, then rewrite it.");
-    const result = await rewriteNote(note);
-    await saveNoteNow(result.text);
-    setDrawerOpen(true);
-    setPreview(false);
+    const result = await rewriteNote(note, aiAbortRef.current?.signal);
+    return {
+      label: "Expand / Rewrite Note",
+      note: result.text,
+      summary: "Replace the note with the rewritten version",
+    };
   };
+
+  const captureSnapshot = useCallback((): BoardSnapshot => ({
+    elements: JSON.parse(JSON.stringify(elementsRef.current)),
+    files: apiRef.current?.getFiles?.() ?? {},
+    note,
+  }), [note]);
+
+  const restoreSnapshot = useCallback(
+    async (snap: BoardSnapshot) => {
+      const apiObj = apiRef.current;
+      if (apiObj) {
+        if (Object.keys(snap.files).length) apiObj.addFiles(Object.values(snap.files) as any[]);
+        apiObj.updateScene({ elements: snap.elements as any });
+      }
+      elementsRef.current = snap.elements as any[];
+      setNote(snap.note);
+      const boardId = activeIdRef.current;
+      if (boardId != null) {
+        pendingCanvas.current = { boardId, json: serializeCanvas(snap.elements, snap.files) };
+        pendingNote.current = { boardId, content: snap.note };
+        await flushPending();
+      }
+    },
+    [flushPending],
+  );
+
+  const applyAiPreview = useCallback(async () => {
+    if (!aiPreview) return;
+    const { proposed, before } = aiPreview;
+    setAiPreview(null);
+    // One atomic, undoable step (#21/#8): snapshot first, then apply both halves.
+    undoStackRef.current.push(before);
+    setUndoTick((t) => t + 1);
+    try {
+      if (proposed.elements) {
+        apiRef.current?.updateScene({ elements: proposed.elements as any });
+        elementsRef.current = proposed.elements as any[];
+        apiRef.current?.scrollToContent();
+      }
+      if (proposed.note != null) {
+        setDrawerOpen(true);
+        await saveNoteNow(proposed.note);
+      }
+      if (proposed.elements) {
+        const boardId = activeIdRef.current;
+        if (boardId != null) {
+          pendingCanvas.current = {
+            boardId,
+            json: serializeCanvas(proposed.elements, apiRef.current?.getFiles?.() ?? {}),
+          };
+          await flushPending();
+        }
+      }
+    } catch (e) {
+      showError(e);
+    }
+  }, [aiPreview, flushPending, saveNoteNow, showError]);
+
+  const doUndo = useCallback(async () => {
+    const prev = undoStackRef.current.undo(captureSnapshot());
+    if (!prev) return;
+    setUndoTick((t) => t + 1);
+    await restoreSnapshot(prev);
+  }, [captureSnapshot, restoreSnapshot]);
+
+  const doRedo = useCallback(async () => {
+    const next = undoStackRef.current.redo(captureSnapshot());
+    if (!next) return;
+    setUndoTick((t) => t + 1);
+    await restoreSnapshot(next);
+  }, [captureSnapshot, restoreSnapshot]);
+
+  // App-level undo/redo for note + AI changes. Inside the Excalidraw canvas
+  // its own history handles Ctrl+Z, so we only act outside it.
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.(".excalidraw")) return;
+      const key = e.key.toLowerCase();
+      if (key === "z" && !e.shiftKey) {
+        e.preventDefault();
+        void doUndo();
+      } else if ((key === "z" && e.shiftKey) || key === "y") {
+        e.preventDefault();
+        void doRedo();
+      }
+    };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [doUndo, doRedo]);
 
   if (loading) return <div className="p-8">Loading...</div>;
 
   return (
-    <div className="flex h-full w-full">
+    <div className="flex h-full w-full bg-white text-neutral-900 dark:bg-neutral-900 dark:text-neutral-100">
       <aside className="w-56 border-r p-3 flex flex-col gap-2 overflow-y-auto">
         <div className="font-bold">Boards</div>
         <button
@@ -325,59 +811,171 @@ export default function App() {
         >
           + New
         </button>
-        {boards.map((b) => (
-          <div key={b.id} className={`flex items-center gap-1 ${activeId === b.id ? "font-bold" : ""}`}>
-            <button className="flex-1 text-left truncate" onClick={() => selectBoard(b.id)}>
-              {b.name}
-            </button>
+        <button className="border rounded px-2 py-1" onClick={() => setTemplatesOpen(true)}>
+          ▦ Template…
+        </button>
+        <div className="flex gap-1">
+          <button className="border rounded px-2 py-1 flex-1" onClick={() => setCaptureOpen(true)} title="Quick capture (Ctrl+Shift+N)">
+            ⚡ Quick capture
+          </button>
+          <button className="border rounded px-2 py-1 flex-1" onClick={() => setAskOpen(true)} title="Ask your notes (FTS retrieval + local LLM, streamed)">
+            💬 Ask notes
+          </button>
+          <button className="border rounded px-2 py-1" onClick={() => setHelpOpen(true)} title="Shortcuts (Ctrl+/)" aria-label="Keyboard shortcuts help">
+            ⌨ ?
+          </button>
+        </div>
+        <button
+          className="border rounded px-2 py-1"
+          onClick={() => activeId != null && setPresentationOpen(true)}
+          disabled={activeId == null}
+          title="Step through frames full-screen"
+        >
+          ▶ Present
+        </button>
+        <button
+          className="border rounded px-2 py-1"
+          onClick={() => activeId != null && setHistoryOpen(true)}
+          disabled={activeId == null}
+          title="Version history: automatic snapshots with restore"
+        >
+          🕘 History
+        </button>
+        <div className="flex gap-1" role="group" aria-label="Export board">
+          {(["png", "svg", "pdf"] as const).map((kind) => (
             <button
-              onClick={() => {
-                const n = prompt("Rename", b.name);
-                if (n) rename(b.id, n).catch(showError);
-              }}
+              key={kind}
+              className="border rounded px-2 py-1 flex-1 uppercase"
+              disabled={activeId == null}
+              onClick={() => exportScene(kind).catch(showError)}
+              title={`Export board as ${kind.toUpperCase()}`}
             >
-              ✎
+              {kind}
             </button>
-            <button
-              onClick={() => {
-                if (confirm(`Delete board "${b.name}"?`)) remove(b.id).catch(showError);
+          ))}
+        </div>
+        <div className="flex gap-1" role="group" aria-label="Backup and import">
+          <button className="border rounded px-2 py-1 flex-1" disabled={activeId == null} onClick={() => exportActiveMarkdown().catch(showError)} title="Export this board's note as Markdown">
+            MD
+          </button>
+          <button className="border rounded px-2 py-1 flex-1" onClick={() => exportBackupJson().catch(showError)} title="Full backup as JSON (boards, canvases, notes, tags)">
+            💾 JSON
+          </button>
+          <button className="border rounded px-2 py-1 flex-1" onClick={() => exportBackupZip().catch(showError)} title="Full backup as ZIP (JSON + readable .md notes)">
+            💾 ZIP
+          </button>
+          <label className="border rounded px-2 py-1 flex-1 text-center cursor-pointer" title="Import a backup (.zip/.json) or a Markdown note (.md)">
+            ⬆ Import
+            <input
+              type="file"
+              accept=".zip,.json,.md,.markdown,text/markdown"
+              className="hidden"
+              aria-label="Import backup or markdown file"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = "";
+                if (f) importFile(f).catch(showError);
               }}
-            >
-              ✕
+            />
+          </label>
+        </div>
+        {backupMsg && <div className="text-xs opacity-80" role="status">{backupMsg}</div>}
+        {(() => {
+          const metaTags = new Map(allNotes.map((n) => [n.board_id, [...(n.tags ?? []), ...extractHashtags(n.content)]]));
+          const visible = tagFilter
+            ? boards.filter((b) => (metaTags.get(b.id) ?? b.tags ?? []).some((t) => t.toLowerCase() === tagFilter.toLowerCase()))
+            : boards;
+          return visible.map((b) => (
+            <div key={b.id} className={`flex items-center gap-1 ${activeId === b.id ? "font-bold" : ""}`}>
+              <button className="flex-1 text-left truncate" onClick={() => selectBoard(b.id)}>
+                {b.name}
+                {(b.tags?.length ?? 0) > 0 && <span className="text-[10px] opacity-60 ml-1">#{b.tags!.join(" #")}</span>}
+              </button>
+              <button
+                onClick={() => {
+                  const n = prompt("Rename", b.name);
+                  if (n) rename(b.id, n).catch(showError);
+                }}
+                aria-label={`Rename ${b.name}`}
+              >
+                ✎
+              </button>
+              <button
+                onClick={() => {
+                  if (confirm(`Move board "${b.name}" to trash? You can restore it from Trash.`)) remove(b.id).catch(showError);
+                }}
+                aria-label={`Delete ${b.name} (moves to trash)`}
+                title="Move to trash"
+              >
+                ✕
+              </button>
+            </div>
+          ));
+        })()}
+        <div className="flex gap-1 items-center">
+          <input
+            className="border flex-1 px-1 min-w-0"
+            value={tagFilter}
+            onChange={(e) => setTagFilter(e.target.value.replace(/^#/, ""))}
+            placeholder="Filter by tag…"
+            aria-label="Filter boards by tag"
+          />
+          {tagFilter && (
+            <button onClick={() => setTagFilter("")} aria-label="Clear tag filter">
+              ×
             </button>
-          </div>
-        ))}
+          )}
+        </div>
         <div className="flex gap-1">
           <input
             className="border flex-1 px-1 min-w-0"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && void doSearch()}
-            placeholder="Search boards/notes"
+            placeholder="Search boards/notes" aria-label="Search boards and notes"
           />
           <button onClick={() => void doSearch()}>Go</button>
         </div>
         {hits.length > 0 && (
-          <div className="flex flex-col gap-1">
+          <div className="flex flex-col gap-1" aria-label="Search results">
             {hits.map((h) => (
               <button
-                key={h.id}
-                className="text-left text-sm hover:bg-gray-100 rounded px-1 truncate"
+                key={h.board_id}
+                className="text-left text-sm hover:bg-gray-100 dark:hover:bg-neutral-700 rounded px-1 py-0.5"
                 onClick={() => {
-                  selectBoard(h.id);
+                  selectBoard(h.board_id);
                   setHits([]);
                   setQuery("");
                 }}
               >
-                🔍 {h.name}
+                <span className="block truncate">🔍 {h.name}</span>
+                {h.snippet && (
+                  <span className="block text-xs opacity-70 truncate">
+                    {h.snippet.split(/<\/?b>/).map((part, i, arr) =>
+                      arr.length > 1 && i > 0 && i % 2 === 1 ? <mark key={i}>{part}</mark> : <span key={i}>{part}</span>,
+                    )}
+                  </span>
+                )}
               </button>
             ))}
           </div>
         )}
         <div className="mt-auto flex flex-col gap-2">
+          <button
+            className="border rounded px-2 py-1 text-left"
+            onClick={() => {
+              void loadTrash().catch(showError);
+              setTrashOpen(true);
+            }}
+          >
+            🗑 Trash{trash.length ? ` (${trash.length})` : ""}
+          </button>
           <ModelDownload />
           <button className="border rounded px-2 py-1 text-left" onClick={() => setSettingsOpen(true)}>
             ⚙ Settings
+          </button>
+          <button className="border rounded px-2 py-1 text-left" onClick={() => setPerfOpen(true)} title="Startup time, memory, 1000-element benchmark">
+            📊 Performance
           </button>
         </div>
       </aside>
@@ -390,18 +988,61 @@ export default function App() {
           <CanvasErrorBoundary key={activeId} boardId={activeId}>
             <Excalidraw
               key={activeId}
+              theme={resolvedTheme}
               initialData={canvasData ?? undefined}
               excalidrawAPI={(apiObj: any) => {
                 apiRef.current = apiObj;
               }}
-              onChange={(elements) => {
+              onChange={(elements, _appState, files) => {
                 elementsRef.current = elements as any[];
-                scheduleSaveCanvas(elements);
+                scheduleSaveCanvas(elements, files);
               }}
             />
           </CanvasErrorBoundary>
         )}
-        {saved && <div className="absolute top-2 right-2 bg-green-600 text-white text-xs px-2 py-1 rounded">Saved</div>}
+        {activeId != null && (
+          <div className="absolute top-2 left-2 z-40 flex gap-1" role="toolbar" aria-label="Canvas insert tools">
+            <button
+              className="wb-btn disabled:opacity-40"
+              onClick={() => void doUndo()}
+              disabled={!undoStackRef.current.canUndo()}
+              title="Undo AI/note change (Ctrl+Z outside canvas)"
+              aria-label="Undo"
+            >
+              ↩ Undo{undoTick >= 0 && undoStackRef.current.canUndo() ? ` (${undoStackRef.current.undoDepth})` : ""}
+            </button>
+            <button
+              className="wb-btn disabled:opacity-40"
+              onClick={() => void doRedo()}
+              disabled={!undoStackRef.current.canRedo()}
+              title="Redo (Ctrl+Y outside canvas)"
+              aria-label="Redo"
+            >
+              ↪ Redo
+            </button>
+            <button className="wb-btn" onClick={insertSticky} title="Insert a sticky note">
+              + Sticky
+            </button>
+            <button className="wb-btn" onClick={insertFrame} title="Insert a frame/section">
+              + Frame
+            </button>
+            <label className="wb-btn cursor-pointer" title="Insert an image (also: paste or drag onto canvas)">
+              + Image
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                aria-label="Insert image file"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = "";
+                  if (f) insertImageFile(f).catch(showError);
+                }}
+              />
+            </label>
+          </div>
+        )}
+        {saved && <div role="status" className="absolute top-2 right-2 bg-green-600 text-white text-xs px-2 py-1 rounded">Saved</div>}
         {error && (
           <div
             className="absolute top-2 left-1/2 -translate-x-1/2 bg-red-600 text-white text-xs px-3 py-1 rounded z-50 cursor-pointer max-w-[80%]"
@@ -412,35 +1053,198 @@ export default function App() {
           </div>
         )}
         <StatusPill />
-        <AiCommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} onAction={handleAiAction} />
+        <PresentationMode
+          open={presentationOpen}
+          elements={elementsRef.current}
+          onViewport={(step) => {
+            const vw = Math.max(300, window.innerWidth * 0.65);
+            const vh = Math.max(200, window.innerHeight * 0.85);
+            const zoomValue = Math.max(0.1, Math.min(2, Math.min(vw / Math.max(1, step.width), vh / Math.max(1, step.height))));
+            apiRef.current?.updateScene({
+              appState: {
+                scrollX: vw / (2 * zoomValue) - (step.x + step.width / 2),
+                scrollY: vh / (2 * zoomValue) - (step.y + step.height / 2),
+                zoom: { value: zoomValue },
+              } as any,
+            });
+          }}
+          onClose={() => setPresentationOpen(false)}
+        />
+        <TemplatesModal
+          open={templatesOpen}
+          onClose={() => setTemplatesOpen(false)}
+          onPick={(t) => {
+            void flushPending()
+              .then(() => create(`${TEMPLATE_LABELS[t]} template`))
+              .then((b) => setPendingTemplate({ boardId: b.id, template: t }))
+              .catch(showError);
+          }}
+        />
+        <AiCommandPalette
+          open={paletteOpen}
+          onClose={() => setPaletteOpen(false)}
+          onStop={() => aiAbortRef.current?.abort()}
+          onAction={async (a) => {
+            aiAbortRef.current = new AbortController();
+            try {
+              const proposed = await handleAiAction(a);
+              if (proposed) setAiPreview({ proposed, before: captureSnapshot() });
+            } finally {
+              aiAbortRef.current = null;
+            }
+          }}
+        />
+        <AskPanel open={askOpen} onClose={() => setAskOpen(false)} onNavigate={(id) => selectBoard(id)} />
+        <AiPreviewModal
+          proposed={aiPreview?.proposed ?? null}
+          before={aiPreview?.before ?? { elements: [], files: {}, note: "" }}
+          onAccept={() => void applyAiPreview()}
+          onReject={() => setAiPreview(null)}
+        />
+        <ShortcutsHelp open={helpOpen} onClose={() => setHelpOpen(false)} />
+        <OnboardingModal open={onboardingOpen} onClose={dismissOnboarding} />
+        <PerfModal
+          open={perfOpen}
+          onClose={() => setPerfOpen(false)}
+          startupMs={startupMs}
+          elementCount={elementsRef.current.filter((el: any) => !el.isDeleted).length}
+        />
+        {dbLockedState && (
+          <UnlockModal
+            onUnlocked={() => {
+              setDbLockedState(false);
+              void load().catch(showError);
+            }}
+          />
+        )}
+        <TrashModal
+          open={trashOpen}
+          trash={trash}
+          onClose={() => setTrashOpen(false)}
+          onRestore={(id) => void restore(id).catch(showError)}
+          onPermanentDelete={(id) => void permanentDelete(id).catch(showError)}
+        />
+        <HistoryModal
+          open={historyOpen}
+          boardId={activeId}
+          boardName={boards.find((b) => b.id === activeId)?.name ?? ""}
+          onClose={() => setHistoryOpen(false)}
+          onBeforeSnapshot={() => flushPending()}
+          onRestored={() => {
+            // Drop any pending debounced saves so they cannot overwrite
+            // the restored state, then reload canvas + note from the DB.
+            if (saveTimer.current) clearTimeout(saveTimer.current);
+            if (noteTimer.current) clearTimeout(noteTimer.current);
+            pendingCanvas.current = null;
+            pendingNote.current = null;
+            setLoadedFor(null);
+            loadedForRef.current = null;
+            setBoardReloadTick((t) => t + 1);
+          }}
+          onError={showError}
+        />
+        <QuickCapture open={captureOpen} onClose={() => setCaptureOpen(false)} onCreate={handleQuickCapture} />
         <SettingsModal
           open={settingsOpen}
           onClose={() => setSettingsOpen(false)}
-          onSaved={(r) =>
-            r.restart_error
-              ? setError(`Settings saved, but restarting the AI server failed: ${r.restart_error}`)
-              : setError("")
-          }
+          onSaved={(r) => {
+            setThemeSetting(normalizeTheme(r.settings.theme));
+            if (r.restart_error) {
+              setError(`Settings saved, but restarting the AI server failed: ${r.restart_error}`);
+            } else {
+              setError("");
+            }
+          }}
         />
       </main>
       <aside className={`border-l transition-all ${drawerOpen ? "w-80" : "w-8"} p-2`}>
-        <button onClick={() => setDrawerOpen((o) => !o)}>{drawerOpen ? "›" : "‹"}</button>
+        <button onClick={() => setDrawerOpen((o) => !o)} aria-label="Toggle note panel" aria-expanded={drawerOpen}>{drawerOpen ? "›" : "‹"}</button>
         {drawerOpen && (
           <div className="flex flex-col h-full gap-2">
-            <div className="flex gap-2">
-              <button className={`px-2 py-1 rounded ${!preview ? "bg-black text-white" : "border"}`} onClick={() => setPreview(false)}>
-                Edit
-              </button>
-              <button className={`px-2 py-1 rounded ${preview ? "bg-black text-white" : "border"}`} onClick={() => setPreview(true)}>
-                Preview
-              </button>
+            <div className="flex gap-2" role="group" aria-label="Note view mode">
+              {(["edit", "split", "preview"] as const).map((m) => (
+                <button
+                  key={m}
+                  className={`px-2 py-1 rounded capitalize ${noteMode === m ? "bg-black text-white dark:bg-white dark:text-black" : "border"}`}
+                  onClick={() => setNoteMode(m)}
+                  aria-pressed={noteMode === m}
+                >
+                  {m}
+                </button>
+              ))}
             </div>
-            {preview ? (
-              <div className="prose flex-1 overflow-auto">
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{note}</ReactMarkdown>
+            {(noteMode === "edit" || noteMode === "split") && (
+              <textarea
+                className={`${noteMode === "split" ? "flex-1 min-h-0" : "flex-1"} border p-2 rounded`}
+                value={note}
+                aria-label="Board note (markdown)"
+                placeholder={"# Note\n\n- [ ] task\n\n[[Other board]]"}
+                onChange={(e) => scheduleSaveNote(e.target.value)}
+              />
+            )}
+            {(noteMode === "preview" || noteMode === "split") && (
+              <NotePreview
+                note={note}
+                onToggleChecklist={(occurrence, checked) => scheduleSaveNote(toggleCheckbox(note, occurrence, checked))}
+                onWikiLink={(name) => navigateToBoardName(name)}
+              />
+            )}
+            {activeId != null && (
+              <div className="text-xs space-y-1">
+                <div className="flex flex-wrap gap-1 items-center" aria-label="Board tags">
+                  <span className="font-bold text-[11px] uppercase tracking-wide opacity-70">Tags</span>
+                  {(boards.find((b) => b.id === activeId)?.tags ?? []).map((t) => (
+                    <button
+                      key={t}
+                      className="border rounded px-1.5 py-0.5 hover:bg-gray-100 dark:hover:bg-neutral-700"
+                      title="Click to remove tag"
+                      onClick={() => {
+                        const cur = boards.find((b) => b.id === activeId)?.tags ?? [];
+                        void setTags(activeId, cur.filter((x) => x !== t)).catch(showError);
+                      }}
+                    >
+                      #{t} ×
+                    </button>
+                  ))}
+                </div>
+                <form
+                  className="flex gap-1"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const additions = tagDraft.split(",").map((s) => s.trim()).filter(Boolean);
+                    if (!additions.length || activeId == null) return;
+                    const cur = boards.find((b) => b.id === activeId)?.tags ?? [];
+                    void setTags(activeId, [...cur, ...additions])
+                      .then(() => setTagDraft(""))
+                      .catch(showError);
+                  }}
+                >
+                  <input
+                    className="border rounded flex-1 px-1 min-w-0"
+                    value={tagDraft}
+                    onChange={(e) => setTagDraft(e.target.value)}
+                    placeholder="add, tags"
+                    aria-label="Add tags (comma separated)"
+                  />
+                  <button className="border rounded px-2" type="submit">
+                    Add
+                  </button>
+                </form>
+                <BacklinksPanel
+                  current={
+                    activeId == null
+                      ? null
+                      : {
+                          board_id: activeId,
+                          name: boards.find((b) => b.id === activeId)?.name ?? "",
+                          content: note,
+                          tags: boards.find((b) => b.id === activeId)?.tags ?? [],
+                        }
+                  }
+                  allNotes={allNotes}
+                  onNavigate={(id) => selectBoard(id)}
+                />
               </div>
-            ) : (
-              <textarea className="flex-1 border p-2" value={note} onChange={(e) => scheduleSaveNote(e.target.value)} />
             )}
           </div>
         )}
