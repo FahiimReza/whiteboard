@@ -1498,7 +1498,7 @@ export default function App() {
         )}
         {activeId != null && (
           <div
-            className="absolute top-3.5 left-1/2 -translate-x-1/2 z-40 flex items-center gap-1 px-2 py-1.5 rounded-xl bg-white/95 dark:bg-[#161920]/95 backdrop-blur-md border border-slate-200/90 dark:border-[#272D38] shadow-sm max-w-[96%] overflow-x-auto"
+            className="absolute top-[4.5rem] left-1/2 -translate-x-1/2 z-40 flex items-center gap-1 px-2 py-1.5 rounded-xl bg-white/95 dark:bg-[#161920]/95 backdrop-blur-md border border-slate-200/90 dark:border-[#272D38] shadow-sm max-w-[96%] overflow-x-auto"
             role="toolbar"
             aria-label="Canvas insert tools"
           >
@@ -1552,7 +1552,7 @@ export default function App() {
         {saved && <div role="status" className="absolute top-3.5 right-3.5 z-40 bg-emerald-600 text-white text-xs font-medium px-2.5 py-1.5 rounded-lg shadow-xs">Saved</div>}
         {error && (
           <div
-            className="absolute top-16 left-1/2 -translate-x-1/2 bg-rose-600 text-white text-xs font-medium px-3.5 py-2 rounded-lg shadow-lg z-50 cursor-pointer max-w-[80%]"
+            className="absolute top-[8rem] left-1/2 -translate-x-1/2 bg-rose-600 text-white text-xs font-medium px-3.5 py-2 rounded-lg shadow-lg z-50 cursor-pointer max-w-[80%]"
             onClick={() => setError("")}
             title="Click to dismiss"
           >
