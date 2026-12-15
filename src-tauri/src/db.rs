@@ -56,7 +56,10 @@ pub const HISTORY_AUTO_THROTTLE_SECS: i64 = 60;
 /// Current schema version, stored in `PRAGMA user_version`.
 /// v1 (2026-12-15): baseline schema + FTS upkeep triggers on boards/notes
 /// (replacing manual FTS writes in Rust) + one-time FTS rebuild.
-pub const SCHEMA_VERSION: i64 = 1;
+/// v2: `images` table — embedded canvas images stored once as hash-keyed
+/// blobs; canvas JSON in `canvas_snapshots`/`board_history` references them
+/// by `wbHash` instead of inline data URLs (dedupes identical images).
+pub const SCHEMA_VERSION: i64 = 2;
 
 fn parse_tags(raw: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
@@ -78,6 +81,193 @@ fn sanitize_tags(tags: &[String]) -> Vec<String> {
 
 pub struct Db {
     conn: Mutex<Connection>,
+}
+
+// --- Embedded image store (v2): canvas `files` entries carry a data URL in
+// transit but are persisted as `wbHash` references into the `images` table
+// (SHA-256 of the decoded bytes), so identical images are stored once and
+// canvas JSON stays small. `get_canvas` rehydrates data URLs on the way out.
+
+fn b64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = s.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    if clean.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    for chunk in clean.chunks(4) {
+        if chunk.len() < 2 {
+            return None;
+        }
+        let mut vals = [0u32; 4];
+        let mut pad = 0usize;
+        for (i, &c) in chunk.iter().enumerate() {
+            if c == b'=' {
+                pad += 1;
+            } else if pad > 0 {
+                return None;
+            } else {
+                vals[i] = val(c)?;
+            }
+        }
+        let n = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
+/// Move every base64 `dataURL` in the canvas files map into the `images`
+/// table (deduped by content hash) and replace it with a `wbHash` reference.
+/// JSON without embedded images is returned unchanged (byte-identical).
+fn extract_images(conn: &Connection, json: &str) -> Result<String, String> {
+    if !json.contains("dataURL") {
+        return Ok(json.to_string());
+    }
+    let mut value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let Some(files) = value.get_mut("files").and_then(|f| f.as_object_mut()) else {
+        return Ok(json.to_string());
+    };
+    // (old files-map key, content hash) for entries rewritten below. Older
+    // canvases used the data URL itself as the file id/key; remapping those
+    // keys (and element fileIds) to the hash keeps the stored JSON free of
+    // duplicated payloads.
+    let mut remap: Vec<(String, String)> = Vec::new();
+    let mut new_files: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    for (key, entry) in files.iter_mut() {
+        let Some(obj) = entry.as_object_mut() else {
+            new_files.insert(key.clone(), std::mem::take(entry));
+            continue;
+        };
+        let Some(data_url) = obj.get("dataURL").and_then(|v| v.as_str()).map(str::to_string) else {
+            new_files.insert(key.clone(), std::mem::take(entry));
+            continue;
+        };
+        let Some((header, payload)) = data_url.split_once(',') else {
+            new_files.insert(key.clone(), std::mem::take(entry));
+            continue;
+        };
+        if !header.contains(";base64") {
+            new_files.insert(key.clone(), std::mem::take(entry));
+            continue;
+        }
+        let Some(bytes) = b64_decode(payload) else {
+            new_files.insert(key.clone(), std::mem::take(entry));
+            continue;
+        };
+        let mime = obj
+            .get("mimeType")
+            .and_then(|v| v.as_str())
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                header
+                    .strip_prefix("data:")
+                    .and_then(|h| h.split(';').next())
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        let hash = sha256_hex(&bytes);
+        conn.execute(
+            "INSERT OR IGNORE INTO images (hash, mime, data) VALUES (?1, ?2, ?3)",
+            params![hash, mime, bytes],
+        )
+        .map_err(|e| e.to_string())?;
+        obj.remove("dataURL");
+        obj.insert("wbHash".to_string(), serde_json::Value::String(hash.clone()));
+        // Legacy entries also stored the data URL in their own `id` field.
+        if obj.get("id").and_then(|v| v.as_str()) == Some(key.as_str()) {
+            obj.insert("id".to_string(), serde_json::Value::String(hash.clone()));
+        }
+        if key != &hash {
+            remap.push((key.clone(), hash.clone()));
+        }
+        new_files.insert(hash, std::mem::take(entry));
+    }
+    *files = new_files;
+    if !remap.is_empty()
+        && let Some(elements) = value.get_mut("elements").and_then(|e| e.as_array_mut())
+    {
+        for el in elements.iter_mut() {
+            if let Some(obj) = el.as_object_mut()
+                && let Some(fid) = obj.get("fileId").and_then(|v| v.as_str()).map(str::to_string)
+                && let Some((_, hash)) = remap.iter().find(|(old, _)| old == &fid)
+            {
+                obj.insert("fileId".to_string(), serde_json::Value::String(hash.clone()));
+            }
+        }
+    }
+    serde_json::to_string(&value).map_err(|e| e.to_string())
+}
+
+/// Inverse of `extract_images`: turn `wbHash` references back into data URLs
+/// for the frontend. Missing blobs simply drop the dataURL (the element then
+/// renders as broken-image in Excalidraw rather than failing the load).
+fn rehydrate_images(conn: &Connection, json: &str) -> Result<String, String> {
+    if !json.contains("wbHash") {
+        return Ok(json.to_string());
+    }
+    let mut value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let Some(files) = value.get_mut("files").and_then(|f| f.as_object_mut()) else {
+        return Ok(json.to_string());
+    };
+    for entry in files.values_mut() {
+        let Some(obj) = entry.as_object_mut() else { continue };
+        let Some(hash) = obj.get("wbHash").and_then(|v| v.as_str()).map(str::to_string) else {
+            continue;
+        };
+        let found: Option<(String, Vec<u8>)> = conn
+            .query_row("SELECT mime, data FROM images WHERE hash=?1", params![hash], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .ok();
+        if let Some((mime, bytes)) = found {
+            obj.insert(
+                "dataURL".to_string(),
+                serde_json::Value::String(format!("data:{mime};base64,{}", b64_encode(&bytes))),
+            );
+        }
+    }
+    serde_json::to_string(&value).map_err(|e| e.to_string())
 }
 
 impl Db {
@@ -148,6 +338,9 @@ impl Db {
             .map_err(|e| e.to_string())?;
         if version < 1 {
             self.migrate_to_v1(&conn)?;
+        }
+        if version < 2 {
+            self.migrate_to_v2(&conn)?;
         }
         // ensure at least one board (FTS row comes from the boards trigger)
         let count: i64 = conn
@@ -262,6 +455,56 @@ impl Db {
             "#,
         )
         .map_err(|e| e.to_string())?;
+        conn.execute_batch("PRAGMA user_version = 1;")
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// v1 -> v2: create the hash-keyed `images` blob table and rewrite every
+    /// canvas/history JSON, replacing inline `dataURL`s with `wbHash`
+    /// references (identical images collapse to one row). Rehydration back
+    /// to data URLs happens transparently in `get_canvas`.
+    fn migrate_to_v2(&self, conn: &Connection) -> Result<(), String> {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS images (
+                hash TEXT PRIMARY KEY,
+                mime TEXT NOT NULL,
+                data BLOB NOT NULL,
+                created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+            );
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        for (table, id_col) in [("canvas_snapshots", "board_id"), ("board_history", "id")] {
+            let col = if table == "canvas_snapshots" { "json" } else { "canvas_json" };
+            let rows: Vec<(i64, String)> = {
+                let mut stmt = conn
+                    .prepare(&format!("SELECT {id_col}, {col} FROM {table}"))
+                    .map_err(|e| e.to_string())?;
+                let mapped = stmt
+                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| e.to_string())?;
+                let mut v = Vec::new();
+                for r in mapped {
+                    v.push(r.map_err(|e| e.to_string())?);
+                }
+                v
+            };
+            for (id, json) in rows {
+                if !json.contains("dataURL") {
+                    continue;
+                }
+                let extracted = extract_images(conn, &json)?;
+                if extracted != json {
+                    conn.execute(
+                        &format!("UPDATE {table} SET {col}=?1 WHERE {id_col}=?2"),
+                        params![extracted, id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -400,7 +643,8 @@ impl Db {
             .map_err(|e| e.to_string())?;
         let mut rows = stmt.query(params![board_id]).map_err(|e| e.to_string())?;
         if let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            Ok(Some(row.get(0).map_err(|e| e.to_string())?))
+            let raw: String = row.get(0).map_err(|e| e.to_string())?;
+            Ok(Some(rehydrate_images(&conn, &raw)?))
         } else {
             Ok(None)
         }
@@ -408,10 +652,11 @@ impl Db {
 
     pub fn save_canvas(&self, board_id: i64, json: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let stored = extract_images(&conn, json)?;
         conn.execute(
             "INSERT INTO canvas_snapshots (board_id, json) VALUES (?1, ?2)
              ON CONFLICT(board_id) DO UPDATE SET json=excluded.json, updated_at=strftime('%s','now')",
-            params![board_id, json],
+            params![board_id, stored],
         )
         .map_err(|e| e.to_string())?;
         Self::maybe_auto_snapshot(&conn, board_id);
@@ -826,5 +1071,146 @@ mod tests {
         let bytes2 = mem.serialize_to_vec().unwrap();
         let mem2 = Db::new_in_memory_from_bytes(bytes2).unwrap();
         assert_eq!(mem2.get_note(b.id).unwrap(), "after in-memory write");
+    }
+
+    fn canvas_with_image(file_id: &str, data_url: &str) -> String {
+        format!(
+            "{{\"elements\":[{{\"id\":\"e1\",\"type\":\"image\",\"fileId\":\"{file_id}\"}}],\"files\":{{\"{file_id}\":{{\"id\":\"{file_id}\",\"mimeType\":\"image/png\",\"created\":1,\"dataURL\":\"{data_url}\"}}}}}}"
+        )
+    }
+
+    #[test]
+    fn images_extracted_deduped_and_rehydrated() {
+        // v2: save_canvas moves data URLs into hash-keyed rows; identical
+        // bytes (even under different file ids/boards) store once; reads
+        // hand the frontend its data URLs back unchanged.
+        let (db, _p) = temp_db("img");
+        let payload = b64_encode(b"hello-image-bytes");
+        let url = format!("data:image/png;base64,{payload}");
+        let a = db.create_board("ImgA").unwrap();
+        let b = db.create_board("ImgB").unwrap();
+        db.save_canvas(a.id, &canvas_with_image("f1", &url)).unwrap();
+        db.save_canvas(b.id, &canvas_with_image("f2", &url)).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let n_images: i64 = conn.query_row("SELECT COUNT(*) FROM images", [], |r| r.get(0)).unwrap();
+        assert_eq!(n_images, 1, "identical images dedupe to one row");
+        let expect_hash = sha256_hex(b"hello-image-bytes");
+        let stored: String = conn
+            .query_row("SELECT json FROM canvas_snapshots WHERE board_id=?1", params![a.id], |r| r.get(0))
+            .unwrap();
+        assert!(!stored.contains("data:image"), "data URL not stored inline: {stored}");
+        assert!(stored.contains(&expect_hash), "wbHash reference stored: {stored}");
+        drop(conn);
+        for id in [a.id, b.id] {
+            let got = db.get_canvas(id).unwrap().unwrap();
+            assert!(got.contains(&url), "rehydrated data URL identical: {got}");
+        }
+        // distinct bytes add a second row
+        let url2 = format!("data:image/png;base64,{}", b64_encode(b"other-bytes"));
+        db.save_canvas(a.id, &canvas_with_image("f1", &url2)).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let n2: i64 = conn.query_row("SELECT COUNT(*) FROM images", [], |r| r.get(0)).unwrap();
+        assert_eq!(n2, 2);
+    }
+
+    #[test]
+    fn images_keyed_by_data_url_are_remapped_to_hash() {
+        // Legacy canvases used the data URL itself as fileId/files key.
+        // Extraction must erase every copy of the payload from stored JSON.
+        let (db, _p) = temp_db("imgkey");
+        let url = format!("data:image/png;base64,{}", b64_encode(b"keyed-image"));
+        let b = db.create_board("ImgKey").unwrap();
+        let json = format!(
+            "{{\"elements\":[{{\"id\":\"e1\",\"type\":\"image\",\"fileId\":\"{url}\"}}],\"files\":{{\"{url}\":{{\"id\":\"{url}\",\"mimeType\":\"image/png\",\"created\":1,\"dataURL\":\"{url}\"}}}}}}"
+        );
+        db.save_canvas(b.id, &json).unwrap();
+        let hash = sha256_hex(b"keyed-image");
+        let conn = db.conn.lock().unwrap();
+        let stored: String = conn
+            .query_row("SELECT json FROM canvas_snapshots WHERE board_id=?1", params![b.id], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+        assert!(!stored.contains("data:image"), "no payload copy remains: {stored}");
+        assert!(stored.contains(&format!("\"fileId\":\"{hash}\"")), "element fileId remapped: {stored}");
+        let got = db.get_canvas(b.id).unwrap().unwrap();
+        assert!(got.contains(&url), "rehydrated: {got}");
+    }
+
+    #[test]
+    fn migrates_v1_db_with_inline_images_to_v2() {
+        // Pre-v2 database: canvas + history rows carry inline data URLs,
+        // user_version = 1. Opening it must extract every image and stamp v2.
+        let path = std::env::temp_dir().join(format!("whiteboard-test-{}-v1images.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+        let url = format!("data:image/png;base64,{}", b64_encode(b"legacy-image"));
+        let canvas = canvas_with_image("oldf", &url);
+        let legacy_id;
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE boards (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                    tags TEXT NOT NULL DEFAULT '[]',
+                    deleted_at INTEGER
+                );
+                CREATE TABLE canvas_snapshots (
+                    board_id INTEGER PRIMARY KEY,
+                    json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                CREATE TABLE notes (
+                    board_id INTEGER PRIMARY KEY,
+                    content TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                CREATE VIRTUAL TABLE search_fts USING fts5(
+                    board_id UNINDEXED, board_name, note_text, tokenize='porter'
+                );
+                CREATE TABLE board_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    board_id INTEGER NOT NULL,
+                    canvas_json TEXT NOT NULL DEFAULT '',
+                    note_text TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT 'auto',
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                PRAGMA user_version = 1;
+                "#,
+            )
+            .unwrap();
+            conn.execute("INSERT INTO boards (name) VALUES ('LegacyImg')", []).unwrap();
+            legacy_id = conn.last_insert_rowid();
+            conn.execute("INSERT INTO notes (board_id, content) VALUES (?1, '')", params![legacy_id]).unwrap();
+            conn.execute(
+                "INSERT INTO canvas_snapshots (board_id, json) VALUES (?1, ?2)",
+                params![legacy_id, canvas],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO board_history (board_id, canvas_json, note_text, label) VALUES (?1, ?2, '', 'auto')",
+                params![legacy_id, canvas],
+            )
+            .unwrap();
+        }
+        let db = Db::new(path.clone()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 2, "user_version stamped to v2");
+        let n_images: i64 = conn.query_row("SELECT COUNT(*) FROM images", [], |r| r.get(0)).unwrap();
+        assert_eq!(n_images, 1, "legacy image extracted once (canvas + history dedupe)");
+        let stored: String = conn
+            .query_row("SELECT json FROM canvas_snapshots WHERE board_id=?1", params![legacy_id], |r| r.get(0))
+            .unwrap();
+        assert!(!stored.contains("data:image"), "stored canvas no longer inline: {stored}");
+        drop(conn);
+        assert!(db.get_canvas(legacy_id).unwrap().unwrap().contains(&url));
+        db.delete_board(legacy_id).unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }
