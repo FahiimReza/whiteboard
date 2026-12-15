@@ -80,7 +80,7 @@ export default function OnboardingModal({ open, onClose }: { open: boolean; onCl
         {error && <div className="text-sm text-red-600 mb-2 break-words">{error}</div>}
         <div className="flex gap-2">
           <button autoFocus className="bg-black text-white rounded px-3 py-1 disabled:opacity-50 dark:bg-white dark:text-black" onClick={() => void download()} disabled={busy}>
-            {busy ? "Downloading…" : "Download model (~2.5 GB)"}
+            {busy ? "Downloading…" : error ? "Retry download" : "Download model (~2.5 GB)"}
           </button>
           <button className="border rounded px-3 py-1" onClick={onClose} disabled={busy}>
             Skip for now

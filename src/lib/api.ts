@@ -14,7 +14,7 @@ export type Settings = {
   enc_salt?: string | null;
   enc_verifier?: string | null;
 };
-export type ModelInfo = { path: string; exists: boolean; file: string };
+export type ModelInfo = { path: string; exists: boolean; file: string; part_bytes: number };
 export type SaveSettingsResult = { settings: Settings; restart_error: string | null };
 
 export const api = {

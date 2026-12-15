@@ -10,22 +10,39 @@ export default function ModelDownload() {
   const [state, setState] = useState<"checking" | "missing" | "downloading" | "done" | "error">("checking");
   const [progress, setProgress] = useState<Progress>({ downloaded: 0, total: 0 });
   const [error, setError] = useState("");
+  const [partBytes, setPartBytes] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
-    api
-      .modelExists()
-      .then((exists) => {
-        if (!cancelled) setState(exists ? "done" : "missing");
-      })
-      .catch((e) => {
-        if (!cancelled) {
-          setState("error");
-          setError(String(e));
-        }
-      });
+    const refresh = () =>
+      api
+        .modelInfo()
+        .then((info) => {
+          if (cancelled) return;
+          setPartBytes(info.part_bytes);
+          if (info.exists) setState("done");
+          else setState((s) => (s === "downloading" || s === "error" ? s : "missing"));
+        })
+        .catch((e) => {
+          if (!cancelled) {
+            setState("error");
+            setError(String(e));
+          }
+        });
+    void refresh();
     let unlisten: (() => void) | undefined;
-    listen<Progress>("model:download-progress", (e) => setProgress(e.payload)).then((f) => (unlisten = f));
+    listen<Progress>("model:download-progress", (e) => {
+      if (cancelled) return;
+      setProgress(e.payload);
+      if (e.payload.total === 1 && e.payload.downloaded === 1) {
+        // Backend emits this sentinel when the model is present; clear the
+        // stale "not downloaded" card even if another component (the
+        // onboarding dialog) drove the download.
+        void refresh();
+      } else if (e.payload.total > 1) {
+        setState("downloading");
+      }
+    }).then((f) => (unlisten = f));
     return () => {
       cancelled = true;
       unlisten?.();
@@ -35,13 +52,18 @@ export default function ModelDownload() {
   const download = async () => {
     setState("downloading");
     setError("");
-    setProgress({ downloaded: 0, total: 0 });
+    setProgress({ downloaded: partBytes, total: 0 });
     try {
       await api.downloadModel();
       setState("done");
     } catch (e) {
       setState("error");
       setError(String(e));
+      // Refresh how much of a partial download is on disk for Resume.
+      api
+        .modelInfo()
+        .then((info) => setPartBytes(info.part_bytes))
+        .catch(() => {});
     }
   };
 
@@ -52,8 +74,15 @@ export default function ModelDownload() {
   return (
     <div className="border rounded p-2 space-y-2 text-sm">
       <div className="font-bold">Local AI model</div>
-      {state === "missing" && <p className="text-xs text-gray-600">Qwen3-4B (Q4_K_M, ~2.5 GB) is not downloaded yet. AI actions need it.</p>}
-      {state === "downloading" && (
+      {state === "missing" && partBytes === 0 && (
+        <p className="text-xs text-gray-600">Qwen3-4B (Q4_K_M, ~2.5 GB) is not downloaded yet. AI actions need it.</p>
+      )}
+      {state === "missing" && partBytes > 0 && (
+        <p className="text-xs text-gray-600">
+          A partial download ({MB(partBytes)}) is saved — Resume continues from there instead of starting over.
+        </p>
+      )}
+      {(state === "downloading" || progress.total > 1) && (
         <div>
           <div className="h-2 bg-gray-200 rounded overflow-hidden">
             <div className="h-full bg-black" style={{ width: `${pct}%` }} />
@@ -69,7 +98,15 @@ export default function ModelDownload() {
         onClick={download}
         disabled={state === "downloading"}
       >
-        {state === "downloading" ? "Downloading…" : state === "error" ? "Retry download" : "Download model"}
+        {state === "downloading"
+          ? "Downloading…"
+          : state === "error"
+            ? partBytes > 0
+              ? "Resume download"
+              : "Retry download"
+            : partBytes > 0
+              ? "Resume download"
+              : "Download model"}
       </button>
     </div>
   );

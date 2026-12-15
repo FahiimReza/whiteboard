@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { Board } from "@/lib/api";
+import { confirmAsync } from "@/lib/confirm";
 import { useFocusTrap } from "@/lib/useFocusTrap";
 
 export default function TrashModal({
@@ -41,8 +42,8 @@ export default function TrashModal({
               </button>
               <button
                 className="border border-red-400 text-red-600 rounded px-2 py-0.5 text-xs"
-                onClick={() => {
-                  if (confirm(`Permanently delete "${b.name}"? This cannot be undone.`)) onPermanentDelete(b.id);
+                onClick={async () => {
+                  if (await confirmAsync(`Permanently delete "${b.name}"? This cannot be undone.`)) onPermanentDelete(b.id);
                 }}
               >
                 Delete forever

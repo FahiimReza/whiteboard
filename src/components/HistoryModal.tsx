@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type HistoryEntry } from "@/lib/api";
+import { confirmAsync } from "@/lib/confirm";
 import { useFocusTrap } from "@/lib/useFocusTrap";
 
 const fmtTime = (secs: number) => new Date(secs * 1000).toLocaleString();
@@ -89,8 +90,8 @@ export default function HistoryModal({
               <button
                 className="border rounded px-2 py-0.5 text-xs shrink-0"
                 disabled={busy}
-                onClick={() => {
-                  if (!confirm(`Restore the "${e.label}" snapshot from ${fmtTime(e.created_at)}? Current state will be snapshotted first.`)) return;
+                onClick={async () => {
+                  if (!(await confirmAsync(`Restore the "${e.label}" snapshot from ${fmtTime(e.created_at)}? Current state will be snapshotted first.`))) return;
                   setBusy(true);
                   api
                     .restoreHistory(e.id)

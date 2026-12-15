@@ -23,7 +23,7 @@ Canvas & boards
 - Presentation mode (Ctrl+P): steps through frames in reading order,
   arrow/space navigation, Esc exits, fullscreen optional
 - Export board to PNG / SVG / PDF (landscape A4, content-fit), single-board
-  Markdown export
+  Markdown export — all via native Save dialogs (no browser downloads)
 
 Notes & knowledge
 
@@ -59,7 +59,10 @@ AI (local model, Ctrl-K)
 
 - Cluster canvas text into topics, summarize + extract tasks into the note,
   generate a flowchart from note/canvas text, expand/rewrite the note — all
-  JSON-schema-constrained with retry + Zod validation
+  JSON-schema-constrained with retry + Zod validation. A rewrite that comes
+  back near-identical to the original is detected (word-set similarity) and
+  retried once at higher temperature; if it echoes again, it errors instead
+  of silently proposing a no-op
 - Every AI action first computes a proposed change shown in a preview dialog
   (before/after); nothing is applied until you Accept, and Accept applies
   atomically as one undoable step
@@ -84,13 +87,19 @@ Settings, theme & privacy
   is held **only in memory** while the app runs (SQLite deserialize) and
   the encrypted file is rewritten on exit and at least every 30 seconds —
   no plaintext copy is ever written to disk while encryption is on, even
-  after a crash (a crash can lose up to ~30 seconds of edits). A lost
+  after a crash (a crash can lose up to ~30 seconds of edits). Writes are
+  atomic (fsynced temp file + rename) and the previous encrypted copy is
+  kept as `whiteboard.db.enc.bak`, so a failed write never destroys the
+  last good database. A lost
   passphrase is **unrecoverable**: export a ZIP backup before enabling.
   Anyone who can use the unlocked app can disable encryption in Settings
   without re-entering the passphrase, so this protects a powered-off
   disk/laptop, not a running or unlocked session
 - First-run onboarding explains the one-time ~2.5 GB model download, its
-  SHA-256 verification, and that everything else works offline without it
+  SHA-256 verification, and that everything else works offline without it.
+  The download checks free disk space first and resumes over HTTP `Range`
+  if interrupted — a partial `.part` file is kept and continued, not
+  restarted
 - Accessibility: labelled controls throughout, focus-visible outlines,
   dialogs are labelled modal surfaces with Esc to close
 - Performance panel: time-to-boards-loaded, document load, JS heap,

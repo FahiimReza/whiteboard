@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type ModelInfo, type SaveSettingsResult } from "@/lib/api";
 import { normalizeTheme } from "@/lib/theme";
+import { confirmAsync } from "@/lib/confirm";
 import { useFocusTrap } from "@/lib/useFocusTrap";
 
 export default function SettingsModal({
@@ -161,8 +162,8 @@ export default function SettingsModal({
               <button
                 className="border border-red-400 text-red-600 rounded px-2 py-1 text-sm disabled:opacity-50"
                 disabled={encBusy}
-                onClick={() => {
-                  if (!confirm("Disable database encryption? The DB will be stored in plaintext from now on. (Disabling does not need the passphrase again — anyone who can use the unlocked app can turn this off.)")) return;
+                onClick={async () => {
+                  if (!(await confirmAsync("Disable database encryption? The DB will be stored in plaintext from now on. (Disabling does not need the passphrase again — anyone who can use the unlocked app can turn this off.)"))) return;
                   setEncBusy(true);
                   api
                     .disableEncryption()

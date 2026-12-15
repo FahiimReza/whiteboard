@@ -67,22 +67,54 @@ fn remove_plain_files(dir: &std::path::Path) {
         "whiteboard.db-shm",
         "whiteboard.db-journal",
         "whiteboard.db.tmp",
+        "whiteboard.db.enc.tmp",
+        "whiteboard.db.enc.bak.tmp",
     ] {
         let _ = std::fs::remove_file(dir.join(name));
     }
 }
 
-/// Encrypt `bytes` to `whiteboard.db.enc` atomically (tmp + rename).
+/// Encrypt `bytes` to `whiteboard.db.enc` atomically: write the new
+/// ciphertext to a temp file (fsynced), rotate the previous `.enc` to
+/// `.enc.bak` (also via temp + rename), then rename the temp over `.enc`.
+/// A crash at any point leaves either the old or the new copy intact —
+/// never a torn file — and the previous copy survives as `.enc.bak`.
 fn write_encrypted_db(
     dir: &std::path::Path,
     passphrase: &str,
     salt: &[u8],
     bytes: &[u8],
 ) -> Result<(), String> {
+    use std::io::Write;
     let cipher = enc::encrypt_bytes(passphrase, salt, bytes)?;
+    let enc_path = dir.join("whiteboard.db.enc");
     let tmp = dir.join("whiteboard.db.enc.tmp");
-    std::fs::write(&tmp, cipher).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, dir.join("whiteboard.db.enc")).map_err(|e| e.to_string())
+    {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(&cipher).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    if enc_path.is_file() {
+        let bak_tmp = dir.join("whiteboard.db.enc.bak.tmp");
+        std::fs::copy(&enc_path, &bak_tmp).map_err(|e| e.to_string())?;
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&bak_tmp) {
+            let _ = f.sync_all();
+        }
+        std::fs::rename(&bak_tmp, dir.join("whiteboard.db.enc.bak")).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, &enc_path).map_err(|e| e.to_string())
+}
+
+/// The encrypted DB file to unlock from: the live copy, or its `.bak`
+/// rotation if a crash removed the live copy mid-swap.
+fn encrypted_db_path(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let (_plain, encrypted) = db_paths(dir);
+    if encrypted.is_file() {
+        Some(encrypted)
+    } else {
+        let bak = dir.join("whiteboard.db.enc.bak");
+        bak.is_file().then_some(bak)
+    }
 }
 
 /// Serialize the in-memory/file DB and write it encrypted. No-op without a
@@ -232,10 +264,9 @@ fn db_locked(state: tauri::State<'_, SharedDb>) -> bool {
 #[tauri::command]
 fn unlock_database(app: AppHandle, passphrase: String) -> Result<(), String> {
     let dir = resolve_data_dir(&app)?;
-    let (_plain, encrypted) = db_paths(&dir);
-    if !encrypted.is_file() {
+    let Some(encrypted) = encrypted_db_path(&dir) else {
         return Err("no encrypted database found".into());
-    }
+    };
     let cipher = std::fs::read(&encrypted).map_err(|e| e.to_string())?;
     let plain_bytes = enc::decrypt_bytes(&passphrase, &cipher)?;
     // Decrypted DB lives only in RAM from here on; the .enc file stays as
@@ -304,7 +335,7 @@ fn disable_encryption(app: AppHandle, state: tauri::State<'_, SharedDb>) -> Resu
     let dir = resolve_data_dir(&app)?;
     let (_plain, encrypted) = db_paths(&dir);
     let mut guard = state.lock().map_err(|e| e.to_string())?;
-    if guard.db.is_none() && encrypted.is_file() {
+    if guard.db.is_none() && encrypted_db_path(&dir).is_some() {
         return Err("unlock the database before changing encryption settings".into());
     }
     if let Some(db) = &guard.db {
@@ -319,6 +350,7 @@ fn disable_encryption(app: AppHandle, state: tauri::State<'_, SharedDb>) -> Resu
             guard.in_memory = false;
         }
         let _ = std::fs::remove_file(&encrypted);
+        let _ = std::fs::remove_file(dir.join("whiteboard.db.enc.bak"));
     }
     let mut current = settings::load(&dir);
     current.enc_salt = None;
@@ -423,6 +455,7 @@ struct ModelInfo {
     path: String,
     exists: bool,
     file: String,
+    part_bytes: u64,
 }
 
 #[tauri::command]
@@ -433,6 +466,7 @@ fn model_info(app: AppHandle) -> Result<ModelInfo, String> {
         exists: path.is_file(),
         file: model_manager::MODEL_FILE.to_string(),
         path: path.display().to_string(),
+        part_bytes: model_manager::part_len(&dir),
     })
 }
 
@@ -441,13 +475,15 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
         .setup(|app| {
             let handle = app.handle().clone();
             let dir = resolve_data_dir(&handle)?;
             let (plain, encrypted) = db_paths(&dir);
             // Encrypted DB present (#18): start locked; the UI prompts for
             // the passphrase and calls unlock_database before any board use.
-            let initial = if encrypted.is_file() {
+            let initial = if encrypted.is_file() || dir.join("whiteboard.db.enc.bak").is_file() {
                 DbState { db: None, passphrase: None, in_memory: false, dir: Some(dir.clone()), last_persist: None }
             } else {
                 DbState { db: Some(Db::new(plain)?), passphrase: None, in_memory: false, dir: Some(dir.clone()), last_persist: None }
@@ -483,4 +519,38 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encrypted_db_write_rotates_previous_copy_to_bak() {
+        let dir = std::env::temp_dir().join(format!("wb-enc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let salt = enc::random_salt().unwrap();
+        let enc_path = dir.join("whiteboard.db.enc");
+        let bak_path = dir.join("whiteboard.db.enc.bak");
+
+        write_encrypted_db(&dir, "correct horse battery", &salt, b"first-db-bytes").unwrap();
+        assert!(enc_path.is_file());
+        assert!(!bak_path.exists(), "no previous copy on first write");
+        let first = std::fs::read(&enc_path).unwrap();
+        assert_eq!(enc::decrypt_bytes("correct horse battery", &first).unwrap(), b"first-db-bytes");
+
+        write_encrypted_db(&dir, "correct horse battery", &salt, b"second-db-bytes").unwrap();
+        assert!(bak_path.is_file(), "previous copy kept as .bak after second write");
+        let bak_bytes = std::fs::read(&bak_path).unwrap();
+        assert_eq!(enc::decrypt_bytes("correct horse battery", &bak_bytes).unwrap(), b"first-db-bytes");
+        let second = std::fs::read(&enc_path).unwrap();
+        assert_eq!(enc::decrypt_bytes("correct horse battery", &second).unwrap(), b"second-db-bytes");
+        assert!(!dir.join("whiteboard.db.enc.tmp").exists(), "temp file renamed away");
+
+        assert_eq!(encrypted_db_path(&dir), Some(enc_path.clone()));
+        std::fs::remove_file(&enc_path).unwrap();
+        assert_eq!(encrypted_db_path(&dir), Some(bak_path), "missing live copy falls back to .bak");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

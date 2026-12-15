@@ -17,6 +17,8 @@ import {
   stickySkeleton,
 } from "@/lib/canvasElements";
 import AiCommandPalette, { type AiActionId } from "@/components/AiCommandPalette";
+import ConfirmDialog from "@/components/ConfirmDialog";
+import { confirmAsync } from "@/lib/confirm";
 import ModelDownload from "@/components/ModelDownload";
 import SettingsModal from "@/components/SettingsModal";
 import StatusPill from "@/components/StatusPill";
@@ -45,8 +47,35 @@ import {
 import { isHelpChord, isQuickCaptureChord } from "@/lib/shortcuts";
 import { darkClassFor, normalizeTheme, resolveTheme, type ResolvedTheme, type ThemeSetting } from "@/lib/theme";
 import { UndoStack, type BoardSnapshot, type ProposedChange } from "@/lib/aiChange";
-import { downloadBlob, downloadText, fitRect, safeFilename } from "@/lib/exportBoard";
+import { fitRect, safeFilename } from "@/lib/exportBoard";
 import { TEMPLATE_LABELS, templateSkeletons, type TemplateId } from "@/lib/canvasElements";
+import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
+import { writeFile, writeTextFile } from "@tauri-apps/plugin-fs";
+import { downloadDir, join } from "@tauri-apps/api/path";
+
+/** Native save-dialog export (#1): asks the user where to save (defaulting
+ * to the Downloads folder), then writes via the scoped fs plugin. Browser
+ * <a download> is no longer used, so repeat exports never trigger the
+ * WebView2 "download multiple files" prompt. Returns true if written. */
+async function pickSavePath(filename: string, filterName: string, ext: string): Promise<string | null> {
+  const dir = await downloadDir().catch(() => "");
+  const defaultPath = dir ? await join(dir, filename) : filename;
+  return saveFileDialog({ defaultPath, filters: [{ name: filterName, extensions: [ext] }] });
+}
+
+async function saveBytesViaDialog(bytes: Uint8Array, filename: string, filterName: string, ext: string): Promise<boolean> {
+  const path = await pickSavePath(filename, filterName, ext);
+  if (!path) return false;
+  await writeFile(path, bytes);
+  return true;
+}
+
+async function saveTextViaDialog(text: string, filename: string, filterName: string, ext: string): Promise<boolean> {
+  const path = await pickSavePath(filename, filterName, ext);
+  if (!path) return false;
+  await writeTextFile(path, text);
+  return true;
+}
 
 class CanvasErrorBoundary extends Component<{ boardId: number; children: ReactNode }, { error: string }> {
   state = { error: "" };
@@ -485,7 +514,7 @@ export default function App() {
         appState: { exportBackground: true },
         files,
       });
-      downloadText(new XMLSerializer().serializeToString(svg), safeFilename(name, "svg"), "image/svg+xml;charset=utf-8");
+      await saveTextViaDialog(new XMLSerializer().serializeToString(svg), safeFilename(name, "svg"), "SVG image", "svg");
       return;
     }
     const blob = await exportToBlob({
@@ -495,7 +524,7 @@ export default function App() {
       mimeType: "image/png",
     });
     if (kind === "png") {
-      downloadBlob(blob, safeFilename(name, "png"));
+      await saveBytesViaDialog(new Uint8Array(await blob.arrayBuffer()), safeFilename(name, "png"), "PNG image", "png");
       return;
     }
     // PDF: render PNG on a landscape A4 page (jsPDF, MIT, lazy-loaded).
@@ -517,7 +546,8 @@ export default function App() {
     const pageH = doc.internal.pageSize.getHeight();
     const rect = fitRect(pageW, pageH, img.width, img.height);
     doc.addImage(dataURL, "PNG", rect.x, rect.y, rect.w, rect.h);
-    doc.save(safeFilename(name, "pdf"));
+    const pdfBytes = new Uint8Array(doc.output("arraybuffer"));
+    await saveBytesViaDialog(pdfBytes, safeFilename(name, "pdf"), "PDF document", "pdf");
   }, [boardName]);
 
   const collectBackup = useCallback(async (): Promise<Backup> => {
@@ -538,8 +568,8 @@ export default function App() {
 
   const exportBackupJson = useCallback(async () => {
     const backup = await collectBackup();
-    downloadText(serializeBackup(backup), safeFilename(`whiteboard-backup-${new Date().toISOString().slice(0, 10)}`, "json"), "application/json;charset=utf-8");
-    setBackupMsg(`Exported backup with ${backup.boards.length} board(s) as JSON.`);
+    const saved = await saveTextViaDialog(serializeBackup(backup), safeFilename(`whiteboard-backup-${new Date().toISOString().slice(0, 10)}`, "json"), "JSON backup", "json");
+    setBackupMsg(saved ? `Exported backup with ${backup.boards.length} board(s) as JSON.` : "Export cancelled.");
   }, [collectBackup]);
 
   const exportBackupZip = useCallback(async () => {
@@ -552,8 +582,8 @@ export default function App() {
     });
     zip.file("README.txt", "whiteboard backup\n\nbackup.json restores canvas, notes and tags.\nnotes/*.md are readable copies.\nImport via sidebar Import button.\n");
     const blob = await zip.generateAsync({ type: "blob" });
-    downloadBlob(blob, safeFilename(`whiteboard-backup-${new Date().toISOString().slice(0, 10)}`, "zip"));
-    setBackupMsg(`Exported backup with ${backup.boards.length} board(s) as ZIP.`);
+    const saved = await saveBytesViaDialog(new Uint8Array(await blob.arrayBuffer()), safeFilename(`whiteboard-backup-${new Date().toISOString().slice(0, 10)}`, "zip"), "ZIP backup", "zip");
+    setBackupMsg(saved ? `Exported backup with ${backup.boards.length} board(s) as ZIP.` : "Export cancelled.");
   }, [collectBackup]);
 
   const exportActiveMarkdown = useCallback(async () => {
@@ -561,7 +591,7 @@ export default function App() {
     await flushPending();
     const b = boards.find((x) => x.id === activeIdRef.current);
     if (!b) throw new Error("No board selected.");
-    downloadText(boardToMarkdown({ name: b.name, tags: b.tags ?? [], note }), safeFilename(b.name, "md"), "text/markdown;charset=utf-8");
+    await saveTextViaDialog(boardToMarkdown({ name: b.name, tags: b.tags ?? [], note }), safeFilename(b.name, "md"), "Markdown note", "md");
   }, [boards, flushPending, note]);
 
   const applyBackup = useCallback(
@@ -901,8 +931,8 @@ export default function App() {
                 ✎
               </button>
               <button
-                onClick={() => {
-                  if (confirm(`Move board "${b.name}" to trash? You can restore it from Trash.`)) remove(b.id).catch(showError);
+                onClick={async () => {
+                  if (await confirmAsync(`Move board "${b.name}" to trash? You can restore it from Trash.`)) remove(b.id).catch(showError);
                 }}
                 aria-label={`Delete ${b.name} (moves to trash)`}
                 title="Move to trash"
@@ -1102,6 +1132,7 @@ export default function App() {
           onReject={() => setAiPreview(null)}
         />
         <ShortcutsHelp open={helpOpen} onClose={() => setHelpOpen(false)} />
+        <ConfirmDialog />
         <OnboardingModal open={onboardingOpen} onClose={dismissOnboarding} />
         <PerfModal
           open={perfOpen}

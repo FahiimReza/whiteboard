@@ -16,7 +16,12 @@ function unreachable(port: number, e: unknown): Error {
  * additionalProperties: false) — see lib/schemas.ts.
  * Pass `signal` to cancel (#23); aborts surface as "AI request cancelled".
  */
-export async function llmComplete(prompt: string, schema: unknown, signal?: AbortSignal): Promise<string> {
+export async function llmComplete(
+  prompt: string,
+  schema: unknown,
+  signal?: AbortSignal,
+  opts: { temperature?: number } = {},
+): Promise<string> {
   const [port, token] = await llmEndpoint();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 300_000);
@@ -31,7 +36,7 @@ export async function llmComplete(prompt: string, schema: unknown, signal?: Abor
         model: "local",
         messages: [{ role: "user", content: prompt }],
         response_format: { type: "json_schema", json_schema: { name: "out", schema, strict: true } },
-        temperature: 0.2,
+        temperature: opts.temperature ?? 0.2,
       }),
       signal: ctrl.signal,
     });
