@@ -46,11 +46,10 @@ impl Settings {
         if !matches!(self.theme.as_str(), "light" | "dark" | "system") {
             self.theme = default_theme();
         }
-        if let Some(d) = &self.data_dir {
-            if d.trim().is_empty() {
+        if let Some(d) = &self.data_dir
+            && d.trim().is_empty() {
                 self.data_dir = None;
             }
-        }
         self
     }
 }

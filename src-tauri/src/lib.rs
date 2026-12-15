@@ -42,7 +42,7 @@ fn with_db<T>(state: &SharedDb, f: impl FnOnce(&Db) -> Result<T, String>) -> Res
     if result.is_ok() && guard.passphrase.is_some() && guard.in_memory {
         let due = guard
             .last_persist
-            .map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(PERSIST_INTERVAL_SECS));
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(PERSIST_INTERVAL_SECS));
         if due
             && let Some(dir) = guard.dir.clone()
             && let Err(e) = persist_encrypted(&mut guard, &dir)
@@ -474,7 +474,6 @@ fn model_info(app: AppHandle) -> Result<ModelInfo, String> {
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .setup(|app| {

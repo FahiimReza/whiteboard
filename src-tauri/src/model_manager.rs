@@ -183,9 +183,7 @@ pub fn download(dir: PathBuf, progress: impl Fn(u64, u64)) -> Result<(), String>
         // Corrupt (e.g. stale `.part` from an unrelated file): discard so a
         // retry downloads cleanly, and say so.
         let _ = std::fs::remove_file(&part);
-        return Err(format!(
-            "Downloaded model failed its integrity check (SHA-256 mismatch) and the partial file was discarded. Press Retry to download again."
-        ));
+        return Err("Downloaded model failed its integrity check (SHA-256 mismatch) and the partial file was discarded. Press Retry to download again.".to_string());
     }
     std::fs::rename(&part, &target).map_err(|e| e.to_string())?;
     Ok(())
