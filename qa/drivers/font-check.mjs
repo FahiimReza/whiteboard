@@ -1,0 +1,21 @@
+const targets = await (await fetch("http://127.0.0.1:9222/json/list")).json();
+const page = targets.find(t => t.type === "page");
+const ws = new WebSocket(page.webSocketDebuggerUrl);
+await new Promise((res, rej) => { ws.addEventListener("open", res); ws.addEventListener("error", rej); });
+let id = 0; const pending = new Map();
+ws.addEventListener("message", (m) => { const msg = JSON.parse(m.data); if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); } });
+const send = (method, params = {}) => new Promise((res) => { const i = ++id; pending.set(i, res); ws.send(JSON.stringify({ id: i, method, params })); });
+await send("Runtime.enable");
+const evalJs = async (expr) => {
+  const r = await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true });
+  const res = r.result;
+  if (res?.exceptionDetails) return "EXC: " + (res.exceptionDetails.exception?.description || "").slice(0, 400);
+  return res?.result?.value;
+};
+console.log("EXCALIDRAW_ASSET_PATH:", await evalJs("window.EXCALIDRAW_ASSET_PATH"));
+console.log("origin:", await evalJs("location.origin"));
+console.log("fetch cascadia status:", await evalJs("fetch('/fonts/Cascadia/CascadiaCode-Regular.woff2').then(r=>r.status + ' ' + r.headers.get('content-type')).catch(e=>'ERR '+e)"));
+console.log("fetch excalifont status:", await evalJs("fetch('/fonts/Excalifont/Excalifont-Regular-a88b72a24fb54c9f94e3b5fdaa7481c9.woff2').then(r=>r.status).catch(e=>'ERR '+e)"));
+console.log("document.fonts families:", await evalJs("[...document.fonts].slice(0,20).map(f=>f.family+':'+f.status).join(', ')"));
+console.log("check Excalifont:", await evalJs("document.fonts.check('20px Excalifont')"));
+ws.close(); process.exit(0);
