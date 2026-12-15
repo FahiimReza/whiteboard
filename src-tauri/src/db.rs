@@ -53,6 +53,11 @@ pub struct HistorySnapshot {
 pub const HISTORY_KEEP_PER_BOARD: i64 = 50;
 pub const HISTORY_AUTO_THROTTLE_SECS: i64 = 60;
 
+/// Current schema version, stored in `PRAGMA user_version`.
+/// v1 (2026-12-15): baseline schema + FTS upkeep triggers on boards/notes
+/// (replacing manual FTS writes in Rust) + one-time FTS rebuild.
+pub const SCHEMA_VERSION: i64 = 1;
+
 fn parse_tags(raw: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
 }
@@ -138,6 +143,33 @@ impl Db {
 
     fn migrate(&self) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if version < 1 {
+            self.migrate_to_v1(&conn)?;
+        }
+        // ensure at least one board (FTS row comes from the boards trigger)
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM boards", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if count == 0 {
+            conn.execute("INSERT INTO boards (name) VALUES (?1)", params!["Board 1"])
+                .map_err(|e| e.to_string())?;
+            let id: i64 = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO notes (board_id, content) VALUES (?1, '')",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// v0 -> v1: baseline schema (idempotent), additive columns, FTS upkeep
+    /// triggers, one-time FTS rebuild (heals any drift from the previous
+    /// manual FTS writes), then stamp user_version.
+    fn migrate_to_v1(&self, conn: &Connection) -> Result<(), String> {
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS boards (
@@ -185,25 +217,53 @@ impl Db {
         ] {
             let _ = conn.execute(stmt, []);
         }
-        // ensure at least one board
-        let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM boards", [], |r| r.get(0))
+        // FTS upkeep triggers (v1): boards/notes writes keep search_fts in
+        // sync, replacing the manual FTS writes Rust used to do. The notes
+        // triggers also heal a missing FTS row instead of silently drifting.
+        conn.execute_batch(
+            r#"
+            CREATE TRIGGER IF NOT EXISTS trg_fts_boards_ai AFTER INSERT ON boards BEGIN
+                INSERT INTO search_fts (board_id, board_name, note_text)
+                VALUES (NEW.id, NEW.name, '');
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_fts_boards_au AFTER UPDATE OF name ON boards BEGIN
+                UPDATE search_fts SET board_name = NEW.name WHERE board_id = NEW.id;
+                INSERT INTO search_fts (board_id, board_name, note_text)
+                SELECT NEW.id, NEW.name, COALESCE((SELECT content FROM notes WHERE board_id = NEW.id), '')
+                WHERE NOT EXISTS (SELECT 1 FROM search_fts WHERE board_id = NEW.id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_fts_boards_ad AFTER DELETE ON boards BEGIN
+                DELETE FROM search_fts WHERE board_id = OLD.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_fts_notes_ai AFTER INSERT ON notes BEGIN
+                UPDATE search_fts SET note_text = NEW.content WHERE board_id = NEW.board_id;
+                INSERT INTO search_fts (board_id, board_name, note_text)
+                SELECT NEW.board_id, b.name, NEW.content FROM boards b
+                WHERE b.id = NEW.board_id
+                  AND NOT EXISTS (SELECT 1 FROM search_fts WHERE board_id = NEW.board_id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_fts_notes_au AFTER UPDATE OF content ON notes BEGIN
+                UPDATE search_fts SET note_text = NEW.content WHERE board_id = NEW.board_id;
+                INSERT INTO search_fts (board_id, board_name, note_text)
+                SELECT NEW.board_id, b.name, NEW.content FROM boards b
+                WHERE b.id = NEW.board_id
+                  AND NOT EXISTS (SELECT 1 FROM search_fts WHERE board_id = NEW.board_id);
+            END;
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        // One-time rebuild so pre-v1 databases (manual FTS upkeep) are healed.
+        conn.execute_batch(
+            r#"
+            DELETE FROM search_fts;
+            INSERT INTO search_fts (board_id, board_name, note_text)
+            SELECT b.id, b.name, COALESCE(n.content, '')
+            FROM boards b LEFT JOIN notes n ON n.board_id = b.id;
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
             .map_err(|e| e.to_string())?;
-        if count == 0 {
-            conn.execute("INSERT INTO boards (name) VALUES (?1)", params!["Board 1"])
-                .map_err(|e| e.to_string())?;
-            let id: i64 = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO notes (board_id, content) VALUES (?1, '')",
-                params![id],
-            )
-            .map_err(|e| e.to_string())?;
-            conn.execute(
-                "INSERT INTO search_fts (board_id, board_name, note_text) VALUES (?1, ?2, '')",
-                params![id, "Board 1"],
-            )
-            .map_err(|e| e.to_string())?;
-        }
         Ok(())
     }
 
@@ -248,11 +308,7 @@ impl Db {
         let id = conn.last_insert_rowid();
         conn.execute("INSERT INTO notes (board_id, content) VALUES (?1, '')", params![id])
             .map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT INTO search_fts (board_id, board_name, note_text) VALUES (?1, ?2, '')",
-            params![id, name],
-        )
-        .map_err(|e| e.to_string())?;
+        // search_fts row maintained by triggers (v1)
         Ok(Board { id, name: name.to_string(), tags: Vec::new(), deleted_at: None })
     }
 
@@ -323,21 +379,13 @@ impl Db {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute("UPDATE boards SET name=?1, updated_at=strftime('%s','now') WHERE id=?2", params![name, id])
             .map_err(|e| e.to_string())?;
-        let updated = conn.execute("UPDATE search_fts SET board_name=?1 WHERE board_id=?2", params![name, id])
-            .map_err(|e| e.to_string())?;
-        if updated == 0 {
-            conn.execute(
-                "INSERT INTO search_fts (board_id, board_name, note_text) VALUES (?1, ?2, '')",
-                params![id, name],
-            )
-            .map_err(|e| e.to_string())?;
-        }
+        // search_fts.board_name updated by trigger (v1)
         Ok(())
     }
 
     pub fn delete_board(&self, id: i64) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM search_fts WHERE board_id=?1", params![id]).map_err(|e| e.to_string())?;
+        // search_fts row removed by the boards DELETE trigger (v1)
         conn.execute("DELETE FROM board_history WHERE board_id=?1", params![id]).map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM canvas_snapshots WHERE board_id=?1", params![id]).map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM notes WHERE board_id=?1", params![id]).map_err(|e| e.to_string())?;
@@ -507,11 +555,7 @@ impl Db {
             params![snap.board_id, snap.note_text],
         )
         .map_err(|e| e.to_string())?;
-        conn.execute(
-            "UPDATE search_fts SET note_text=?1 WHERE board_id=?2",
-            params![snap.note_text, snap.board_id],
-        )
-        .map_err(|e| e.to_string())?;
+        // search_fts.note_text updated by the notes trigger (v1)
         Ok(snap.board_id)
     }
 
@@ -535,20 +579,7 @@ impl Db {
             params![board_id, content],
         )
         .map_err(|e| e.to_string())?;
-        // update fts note_text (insert if the FTS row is somehow missing)
-        let updated = conn
-            .execute("UPDATE search_fts SET note_text=?1 WHERE board_id=?2", params![content, board_id])
-            .map_err(|e| e.to_string())?;
-        if updated == 0 {
-            let name: String = conn
-                .query_row("SELECT name FROM boards WHERE id=?1", params![board_id], |r| r.get(0))
-                .unwrap_or_default();
-            conn.execute(
-                "INSERT INTO search_fts (board_id, board_name, note_text) VALUES (?1, ?2, ?3)",
-                params![board_id, name, content],
-            )
-            .map_err(|e| e.to_string())?;
-        }
+        // search_fts.note_text maintained by triggers (v1)
         Self::maybe_auto_snapshot(&conn, board_id);
         Ok(())
     }
@@ -703,6 +734,78 @@ mod tests {
         db.delete_board(b.id).unwrap();
         assert!(db.list_trash().unwrap().is_empty());
         assert_eq!(db.get_note(b.id).unwrap(), "");
+    }
+
+    #[test]
+    fn migrates_old_shape_db_to_v1_with_fts_triggers() {
+        // Build a pre-v1 database by hand: baseline tables WITHOUT the
+        // tags/deleted_at columns, no triggers, user_version = 0, and a
+        // deliberately drifted FTS row (manual upkeep could drift).
+        let path = std::env::temp_dir().join(format!("whiteboard-test-{}-oldshape.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+        let legacy_id;
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE boards (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                CREATE TABLE notes (
+                    board_id INTEGER PRIMARY KEY,
+                    content TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                CREATE VIRTUAL TABLE search_fts USING fts5(
+                    board_id UNINDEXED, board_name, note_text, tokenize='porter'
+                );
+                "#,
+            )
+            .unwrap();
+            conn.execute("INSERT INTO boards (name) VALUES ('Legacy')", []).unwrap();
+            legacy_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO notes (board_id, content) VALUES (?1, 'legacy zebra content')",
+                params![legacy_id],
+            )
+            .unwrap();
+            // drifted FTS row: wrong note text, as manual upkeep might leave
+            conn.execute(
+                "INSERT INTO search_fts (board_id, board_name, note_text) VALUES (?1, 'Legacy', 'stale wrongtext')",
+                params![legacy_id],
+            )
+            .unwrap();
+        }
+        let db = Db::new(path.clone()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION, "user_version stamped");
+        let n_triggers: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'trg_fts_%'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n_triggers, 5, "FTS triggers installed");
+        drop(conn);
+        // FTS rebuilt during migration: real content searchable, drift gone
+        assert!(db.search("zebra").unwrap().iter().any(|h| h.board_id == legacy_id));
+        assert!(db.search("wrongtext").unwrap().is_empty());
+        // additive columns arrived
+        let applied = db.set_board_tags(legacy_id, &["old".into()]).unwrap();
+        assert_eq!(applied, vec!["old".to_string()]);
+        // trigger upkeep without any manual FTS writes in Rust:
+        db.rename_board(legacy_id, "Renamed Legacy").unwrap();
+        assert!(db.search("renamed").unwrap().iter().any(|h| h.board_id == legacy_id));
+        db.save_note(legacy_id, "fresh quokka content").unwrap();
+        assert!(db.search("quokka").unwrap().iter().any(|h| h.board_id == legacy_id));
+        assert!(db.search("zebra").unwrap().is_empty(), "old term replaced via trigger");
+        db.delete_board(legacy_id).unwrap();
+        assert!(db.search("quokka").unwrap().is_empty(), "delete removes FTS row via trigger");
+        assert!(db.search("renamed").unwrap().is_empty());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
