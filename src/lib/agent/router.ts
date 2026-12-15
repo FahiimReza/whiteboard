@@ -7,20 +7,48 @@
 
 import { z } from "zod";
 import { llmComplete } from "@/lib/aiClient";
+import { extractJsonObject } from "@/lib/jsonText";
 import type { Mode, Router, RouteDecision, SkillContext, SkillRegistry } from "./types";
 
 const RouteSchema = z.object({
   skills: z.array(z.string()).min(1).max(5),
   reason: z.string().min(1),
-  mode: z.enum(["do", "hint", "check", "explain", "practice", "outline"]).optional(),
+  mode: z.string().optional(),
 });
+
+export const ROUTE_MODES: Mode[] = ["do", "hint", "check", "explain", "practice", "outline"];
+
+/** Models echo the prompt's human mode labels ("do it for me") verbatim;
+ * normalize aliases instead of rejecting the whole route. Unknown → undefined. */
+export function normalizeMode(raw: string | undefined): Mode | undefined {
+  if (!raw) return undefined;
+  const m = raw.trim().toLowerCase();
+  if ((ROUTE_MODES as string[]).includes(m)) return m as Mode;
+  const aliases: Record<string, Mode> = {
+    "do it for me": "do",
+    "do it": "do",
+    "hint only": "hint",
+    "check my work": "check",
+    "explain this": "explain",
+    "practice / quiz me": "practice",
+    "quiz me": "practice",
+    "outline only": "outline",
+  };
+  return aliases[m];
+}
+
+/** Draw intent in a user message — must route to the canvas skill, never to a
+ * note-writing skill (whose raw output would land in the note as JSON). */
+export function hasDrawIntent(message: string): boolean {
+  return /flowchart|mind ?map|diagram|\bdraw\b|\bdrawing\b|canvas|stickies|sticky notes?|visuali[sz]e/i.test(message);
+}
 
 const RouteJsonSchema = {
   type: "object",
   properties: {
     skills: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 5 },
     reason: { type: "string" },
-    mode: { type: "string" },
+    mode: { type: "string", enum: [...ROUTE_MODES] },
   },
   required: ["skills", "reason"],
   additionalProperties: false,
@@ -42,6 +70,7 @@ function keywordFallback(
   const score = (id: string): number => {
     const s = registry.get(id);
     if (!s || !("detect" in s)) return 0;
+    if (s.detect.requiresContent && !context.note.trim() && !context.canvasText.trim() && !context.selection?.trim()) return 0;
     let n = 0;
     for (const kw of s.detect.keywords ?? []) {
       if (haystack.includes(kw.toLowerCase())) n += 1;
@@ -98,7 +127,7 @@ export function createRouter(registry: SkillRegistry): Router {
         const s = registry.get(id)!;
         return `- ${id}: ${s.description}`;
       }).join("\n");
-      const modeList = ["do it for me", "hint only", "check my work", "explain this", "practice / quiz me", "outline only"].join(", ");
+      const modeList = ROUTE_MODES.join(", ");
       const prompt =
         `You are a routing assistant for a local, offline-first notes app. ` +
         `Pick one or more skills (by id) that best handle the user's message, given their board context. ` +
@@ -115,11 +144,14 @@ export function createRouter(registry: SkillRegistry): Router {
 
       try {
         const raw = await llmComplete(prompt, RouteJsonSchema, undefined, { temperature: 0.1 });
-        const parsed = RouteSchema.safeParse(JSON.parse(raw));
+        const parsed = RouteSchema.safeParse(JSON.parse(extractJsonObject(raw)));
         if (!parsed.success) throw new Error(parsed.error.message);
         const skills = parsed.data.skills.filter((id) => ids.includes(id) || id === "general");
         if (!skills.length) skills.push("general");
-        return { skills, reason: parsed.data.reason, mode: parsed.data.mode ?? undefined, fallback: false };
+        if (hasDrawIntent(message) && ids.includes("canvas") && skills[0] !== "canvas") {
+          skills.unshift("canvas");
+        }
+        return { skills, reason: parsed.data.reason, mode: normalizeMode(parsed.data.mode), fallback: false };
       } catch {
         return keywordFallback(message, context, registry, enabledIds);
       }

@@ -25,6 +25,7 @@ import {
   type Rect,
 } from "@/lib/canvasElements";
 import type { Badge, Skill, SkillRunInput, SkillResult } from "@/lib/agent/types";
+import { extractJsonObject } from "@/lib/jsonText";
 
 const CanvasOpsSchema = z.object({
   title: z.string().optional(),
@@ -42,16 +43,47 @@ const CanvasOpsSchema = z.object({
 });
 type CanvasOps = z.infer<typeof CanvasOpsSchema>;
 
+/** Strict JSON schema for the server grammar (all properties required;
+ * `title` may be ""). */
+export const CanvasOpsJsonSchema = {
+  type: "object",
+  properties: {
+    title: { type: "string" },
+    layout: { type: "string", enum: ["flowchart", "mindmap", "list", "columns"] },
+    items: {
+      type: "array",
+      minItems: 1,
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          label: { type: "string" },
+          detail: { type: "string" },
+        },
+        required: ["id", "label", "detail"],
+        additionalProperties: false,
+      },
+    },
+    edges: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: { from: { type: "string" }, to: { type: "string" } },
+        required: ["from", "to"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["title", "layout", "items", "edges"],
+  additionalProperties: false,
+};
+
 const MAX_ITEMS = 24;
 
 function parseOps(raw: string): { ok: true; ops: CanvasOps } | { ok: false; error: string } {
-  const fenced = raw.replace(/```(?:json)?/gi, "");
-  const start = fenced.indexOf("{");
-  const end = fenced.lastIndexOf("}");
-  if (start < 0 || end <= start) return { ok: false, error: "no JSON object found in model output" };
   let json: unknown;
   try {
-    json = JSON.parse(fenced.slice(start, end + 1));
+    json = JSON.parse(extractJsonObject(raw));
   } catch (e) {
     return { ok: false, error: `JSON parse failed: ${String(e)}` };
   }
@@ -226,7 +258,7 @@ export function createCanvasSkill(): Skill {
     }
 
     const llm = input.llm;
-    if (!llm && !input.llmImage) {
+    if (!llm && !input.llmImage && !input.llmStructured) {
       return {
         change: undefined,
         message: "No model callback provided to the canvas skill.",
@@ -236,9 +268,16 @@ export function createCanvasSkill(): Skill {
       };
     }
 
-    // Prefer the image-aware callback when a canvas screenshot is attached.
-    const callLlm = async (prompt: string): Promise<string> =>
-      input.imageDataUrl && input.llmImage ? input.llmImage(prompt, input.imageDataUrl) : (llm as (p: string) => Promise<string>)(prompt);
+    // Prefer the structured callback (server-grammar JSON) when wired;
+    // otherwise the image-aware callback, then plain text.
+    const callLlm = async (prompt: string): Promise<string> => {
+      if (input.llmStructured) {
+        return input.llmStructured(prompt, CanvasOpsJsonSchema, input.imageDataUrl ?? undefined);
+      }
+      return input.imageDataUrl && input.llmImage
+        ? input.llmImage(prompt, input.imageDataUrl)
+        : (llm as (p: string) => Promise<string>)(prompt);
+    };
 
     let ops: CanvasOps | undefined;
     let lastError = "";

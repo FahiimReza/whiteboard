@@ -1,4 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
+import { stripReasoning, unwrapTextEnvelope } from "./jsonText";
+import { RewriteJsonSchema } from "./schemas";
+
+export { stripReasoning, extractJsonObject, unwrapTextEnvelope } from "./jsonText";
 
 async function llmEndpoint(): Promise<[number, string, string, boolean]> {
   return invoke<[number, string, string, boolean]>("llm_info");
@@ -51,7 +55,15 @@ export async function llmComplete(
   prompt: string,
   schema: unknown,
   signal?: AbortSignal,
-  opts: { temperature?: number; image?: string } = {},
+  opts: {
+    temperature?: number;
+    image?: string;
+    top_p?: number;
+    top_k?: number;
+    min_p?: number;
+    presence_penalty?: number;
+    max_tokens?: number;
+  } = {},
 ): Promise<string> {
   await requireVision(opts.image);
   const [port, token] = await llmEndpoint();
@@ -69,6 +81,11 @@ export async function llmComplete(
         messages: [{ role: "user", content: userContent(prompt, opts.image) }],
         response_format: { type: "json_schema", json_schema: { name: "out", schema, strict: true } },
         temperature: opts.temperature ?? 0.2,
+        ...(opts.top_p !== undefined ? { top_p: opts.top_p } : {}),
+        ...(opts.top_k !== undefined ? { top_k: opts.top_k } : {}),
+        ...(opts.min_p !== undefined ? { min_p: opts.min_p } : {}),
+        ...(opts.presence_penalty !== undefined ? { presence_penalty: opts.presence_penalty } : {}),
+        ...(opts.max_tokens !== undefined ? { max_tokens: opts.max_tokens } : {}),
       }),
       signal: ctrl.signal,
     });
@@ -88,7 +105,21 @@ export async function llmComplete(
   if (typeof content !== "string") {
     throw new Error("Local AI server returned no content");
   }
-  return content;
+  return stripReasoning(content);
+}
+
+/**
+ * Free-text completion through the strict Rewrite envelope
+ * (`{"text": …}`): same server-grammar discipline as structured calls,
+ * with the envelope unwrapped. Reasoning text never reaches the caller.
+ */
+export async function llmCompleteText(
+  prompt: string,
+  signal?: AbortSignal,
+  opts: { temperature?: number; image?: string } = {},
+): Promise<string> {
+  const raw = await llmComplete(prompt, RewriteJsonSchema, signal, opts);
+  return unwrapTextEnvelope(raw);
 }
 
 /**
@@ -151,12 +182,12 @@ export async function llmStream(
         const delta: string | undefined = json?.choices?.[0]?.delta?.content;
         if (typeof delta === "string" && delta) {
           accumulated += delta;
-          opts.onToken?.(accumulated);
+          opts.onToken?.(stripReasoning(accumulated));
         }
       } catch {
         // partial SSE line split across chunks; ignore and continue
       }
     }
   }
-  return accumulated;
+  return stripReasoning(accumulated);
 }

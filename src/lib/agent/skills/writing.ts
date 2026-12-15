@@ -11,6 +11,8 @@
  */
 
 import { isNearIdentical } from "@/lib/aiActions";
+import { RewriteJsonSchema } from "@/lib/schemas";
+import { looksLikeCanvasOpsJson, unwrapTextEnvelope } from "@/lib/jsonText";
 import type { Badge, Skill, SkillRunInput, SkillResult } from "@/lib/agent/types";
 
 const TASKS: Record<string, { prompt: string; label: string }> = {
@@ -94,7 +96,7 @@ export function createWritingSkill(): Skill {
     let result: string;
     let repairs = 0;
     const llm = input.llm;
-    if (!llm) {
+    if (!llm && !input.llmStructured) {
       return {
         change: undefined,
         message: "No model callback provided to the writing skill.",
@@ -103,18 +105,33 @@ export function createWritingSkill(): Skill {
         repairs: 0,
       };
     }
+    const callText = async (prompt: string): Promise<string> =>
+      input.llmStructured
+        ? unwrapTextEnvelope(await input.llmStructured(prompt, RewriteJsonSchema))
+        : (llm as (p: string) => Promise<string>)(prompt);
 
     // Attempt 1
-    const first = await llm(task.prompt + text);
+    const first = await callText(task.prompt + text);
     if (isNearIdentical(text, first) && mode !== "explain") {
       // Attempt 2: stronger instruction
       const retryPrompt =
         `The previous output was almost identical to the input, which is not acceptable for a "${task.label}" request. ` +
         `Rewrite substantially while preserving every fact and the author's voice.\n\n${text}`;
-      result = await llm(retryPrompt + text);
+      result = await callText(retryPrompt + text);
       repairs = 1;
     } else {
       result = first;
+    }
+
+    if (looksLikeCanvasOpsJson(result)) {
+      return {
+        change: undefined,
+        message: "The model returned canvas-drawing JSON instead of note text — nothing was written to your note. Try asking for the drawing explicitly (it routes to the canvas skill).",
+        badge: "UNVERIFIED",
+        badgeEvidence: ["Model output was canvas-ops JSON; refused as a note change."],
+        repairs,
+        extra: { taskKey, original: text, result },
+      };
     }
 
     const echoed = isNearIdentical(text, result);

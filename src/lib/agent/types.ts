@@ -174,6 +174,9 @@ export type SkillRunInput = {
   boardId?: number;         // active board, for per-board state (study weak topics, …)
   /** Model callback provided by the caller (FakeLLM in tests, llmComplete in the app). */
   llm?: (prompt: string) => Promise<string>;
+  /** Schema-constrained model callback (strict JSON schema server-side). Skills
+   * that emit structured JSON should prefer this when present. */
+  llmStructured?: (prompt: string, schema: unknown, imageDataUrl?: string) => Promise<string>;
   /** Optional canvas screenshot (data URL) for vision-capable runs. */
   imageDataUrl?: string | null;
   /** Image-aware model callback; canvas skill prefers it when an image is attached. */

@@ -83,8 +83,9 @@ import { TEMPLATE_LABELS, templateSkeletons, type TemplateId } from "@/lib/canva
 import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { writeFile, writeTextFile } from "@tauri-apps/plugin-fs";
 import { downloadDir, join } from "@tauri-apps/api/path";
-import { llmComplete } from "@/lib/aiClient";
+import { llmComplete, llmCompleteText } from "@/lib/aiClient";
 import { createAgent } from "@/lib/agent";
+import { hasDrawIntent } from "@/lib/agent/router";
 import { createCodeSandbox } from "@/lib/agent/codeSandbox";
 import { analyzeContinue, continuePrompt } from "@/lib/agent/continue";
 import { hasAsked, markAsked } from "@/lib/agent/orchestrator";
@@ -214,7 +215,7 @@ export default function App() {
   const agent = useMemo(() => {
     try {
       return createAgent({
-        llm: (prompt) => llmComplete(prompt, {}, undefined, { temperature: 0.4 }),
+        llm: (prompt) => llmCompleteText(prompt, undefined, { temperature: 0.4 }),
         sandbox: createCodeSandbox(),
       });
     } catch {
@@ -280,6 +281,11 @@ export default function App() {
         );
         skillId = decision.skills[0] ?? "general";
         if (decision.mode) routeMode = decision.mode;
+        // Draw intent must land on the canvas skill — a writing skill would
+        // put raw model JSON into the note (Stage 0 bug).
+        if (skillId !== "canvas" && hasDrawIntent(message) && agent.registry.get("canvas")) {
+          skillId = "canvas";
+        }
       }
       if (!skillId || skillId === "general") {
         const caveat =
@@ -315,10 +321,12 @@ export default function App() {
         message,
         context,
         boardId: activeId,
-        llm: (prompt: string) => llmComplete(prompt, {}, undefined, { temperature: 0.4 }),
+        llm: (prompt: string) => llmCompleteText(prompt, undefined, { temperature: 0.4 }),
+        llmStructured: (prompt: string, schema: unknown, image?: string) =>
+          llmComplete(prompt, schema, undefined, { temperature: 0.4, ...(image ? { image } : {}) }),
         imageDataUrl: canvasImage,
         llmImage: (prompt: string, imageDataUrl: string) =>
-          llmComplete(prompt, {}, undefined, { temperature: 0.4, image: imageDataUrl }),
+          llmCompleteText(prompt, undefined, { temperature: 0.4, image: imageDataUrl }),
       };
       const result = await agent.orchestrator.run(input, { boardId: activeId });
       const caveat =
@@ -366,7 +374,7 @@ export default function App() {
     }
     try {
       const prompt = continuePrompt("Continue where I stopped", analysis.stopPoint, note);
-      const continuation = await llmComplete(prompt, {}, undefined, { temperature: 0.4 });
+      const continuation = await llmCompleteText(prompt, undefined, { temperature: 0.4 });
       if (!continuation.trim()) {
         setBackupMsg("Nothing to continue yet — the note looks complete there.");
         return;
