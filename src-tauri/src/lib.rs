@@ -259,6 +259,10 @@ fn set_board_tags(state: tauri::State<'_, SharedDb>, id: i64, tags: Vec<String>)
 #[tauri::command]
 fn list_note_texts(state: tauri::State<'_, SharedDb>) -> Result<Vec<db::NoteText>, String> { with_db(&state, |d| d.list_note_texts()) }
 #[tauri::command]
+fn board_links(state: tauri::State<'_, SharedDb>, board_id: i64) -> Result<db::BoardLinks, String> { with_db(&state, |d| d.links_for_board(board_id)) }
+#[tauri::command]
+fn resolve_wikilink(state: tauri::State<'_, SharedDb>, source_id: i64, raw_name: String) -> Result<Option<i64>, String> { with_db(&state, |d| d.resolve_wikilink(source_id, &raw_name)) }
+#[tauri::command]
 fn create_snapshot(state: tauri::State<'_, SharedDb>, board_id: i64, label: String) -> Result<i64, String> { with_db(&state, |d| d.snapshot_board(board_id, &label)) }
 #[tauri::command]
 fn list_history(state: tauri::State<'_, SharedDb>, board_id: i64) -> Result<Vec<db::HistoryEntry>, String> { with_db(&state, |d| d.list_history(board_id)) }
@@ -530,7 +534,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_boards, create_board, rename_board, delete_board,
-            trash_board, restore_board, list_trash, set_board_tags, list_note_texts,
+            trash_board, restore_board, list_trash, set_board_tags, list_note_texts, board_links, resolve_wikilink,
             create_snapshot, list_history, get_history, restore_history, history_stats, prune_history,
             get_canvas, save_canvas, get_note, save_note, search,
             db_locked, unlock_database, set_encryption, disable_encryption, restart_llm,

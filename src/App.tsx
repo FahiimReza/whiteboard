@@ -4,7 +4,7 @@ import "@excalidraw/excalidraw/index.css";
 import NotePreview from "@/components/NotePreview";
 import { toggleCheckbox } from "@/lib/markdown";
 import { useBoardStore } from "@/store/useBoardStore";
-import { api, type NoteText, type SearchHit } from "@/lib/api";
+import { api, type BoardLinks, type NoteText, type SearchHit } from "@/lib/api";
 import { clusterElements, generateFlowchart, rewriteNote, summarizeText, type CanvasTextItem } from "@/lib/aiActions";
 import {
   boundArrowSkeleton,
@@ -122,6 +122,7 @@ export default function App() {
   const [tagFilter, setTagFilter] = useState("");
   const [tagDraft, setTagDraft] = useState("");
   const [allNotes, setAllNotes] = useState<NoteText[]>([]);
+  const [boardLinks, setBoardLinks] = useState<BoardLinks | null>(null);
   const [backupMsg, setBackupMsg] = useState("");
   const [dbLockedState, setDbLockedState] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
@@ -377,12 +378,27 @@ export default function App() {
 
   const navigateToBoardName = useCallback(
     (name: string) => {
-      const target = boards.find((b) => b.name.toLowerCase() === name.trim().toLowerCase());
-      if (!target) {
-        showError(`No board named "${name}" to open. Create it or fix the [[link]].`);
-        return;
-      }
-      selectBoard(target.id);
+      // v4: stored ID mapping first (survives renames), name lookup fallback.
+      void (async () => {
+        const sourceId = activeIdRef.current;
+        if (sourceId != null) {
+          try {
+            const resolvedId = await api.resolveWikilink(sourceId, name);
+            if (resolvedId != null) {
+              selectBoard(resolvedId);
+              return;
+            }
+          } catch {
+            // fall through to name lookup
+          }
+        }
+        const target = boards.find((b) => b.name.toLowerCase() === name.trim().toLowerCase());
+        if (!target) {
+          showError(`No board named "${name}" to open. Create it or fix the [[link]].`);
+          return;
+        }
+        selectBoard(target.id);
+      })();
     },
     // selectBoard is stable enough (uses refs + zustand setter)
     // deps intentionally scoped (see comment above)
@@ -406,6 +422,14 @@ export default function App() {
       setAllNotes(await api.listNoteTexts());
     } catch {
       // backlinks/tags panel simply stays stale until next refresh
+    }
+    const linkBoardId = activeIdRef.current;
+    if (linkBoardId != null) {
+      try {
+        setBoardLinks(await api.boardLinks(linkBoardId));
+      } catch {
+        setBoardLinks(null);
+      }
     }
   }, []);
 
@@ -1273,6 +1297,7 @@ export default function App() {
                         }
                   }
                   allNotes={allNotes}
+                  links={boardLinks}
                   onNavigate={(id) => selectBoard(id)}
                 />
               </div>

@@ -64,6 +64,30 @@ pub struct PruneResult {
     pub freed_bytes: i64,
 }
 
+/// One outgoing wikilink of a board (v4): `target_id`/`target_name` are set
+/// when the link resolves to a live board (by stored ID, else live name
+/// lookup); `raw_name` is the text as written in the note.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct LinkOut {
+    pub raw_name: String,
+    pub target_id: Option<i64>,
+    pub target_name: Option<String>,
+}
+
+/// A board linking to the requested one (v4 backlink).
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct LinkedFrom {
+    pub board_id: i64,
+    pub name: String,
+}
+
+/// Full link neighbourhood of a board (v4), for the backlinks panel.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct BoardLinks {
+    pub out: Vec<LinkOut>,
+    pub incoming: Vec<LinkedFrom>,
+}
+
 pub const HISTORY_KEEP_PER_BOARD: i64 = 50;
 pub const HISTORY_AUTO_THROTTLE_SECS: i64 = 60;
 /// Per-board ceiling on stored (compressed) history bytes (#15 size cap):
@@ -78,7 +102,10 @@ pub const HISTORY_MAX_BYTES_PER_BOARD: i64 = 8 * 1024 * 1024;
 /// by `wbHash` instead of inline data URLs (dedupes identical images).
 /// v3: history snapshots stored zlib-compressed (`canvas_z`/`note_z` blobs
 /// + original length columns); per-board byte cap joins the count cap.
-pub const SCHEMA_VERSION: i64 = 3;
+///
+/// v4: `board_links` — wikilink targets stored by stable board ID alongside
+/// the raw `[[Name]]` text, so renames preserve links; refreshed on save.
+pub const SCHEMA_VERSION: i64 = 4;
 
 fn parse_tags(raw: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
@@ -200,6 +227,73 @@ fn decompress_str(bytes: &[u8]) -> Result<String, String> {
 fn history_row_bytes_sql() -> &'static str {
     "LENGTH(COALESCE(canvas_z,'')) + LENGTH(COALESCE(note_z,'')) \
      + LENGTH(canvas_json) + LENGTH(note_text)"
+}
+
+// --- Wikilink ID mapping (v4): notes keep `[[Name]]` text; `board_links`
+// remembers which board ID each raw name pointed at when last saved, so a
+// later rename does not break the link. Resolution always prefers the
+// stored ID (if that board is still live) and falls back to live
+// case-insensitive name lookup (same semantics the frontend used pre-v4).
+
+/// Parse `[[Name]]` targets like the frontend: no `]`/newline inside,
+/// trimmed, de-duplicated case-insensitively keeping first-seen casing.
+fn parse_wikilinks(content: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = content;
+    while let Some(start) = rest.find("[[") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("]]") else { break };
+        let inner = &after[..end];
+        if !inner.contains(']') && !inner.contains('\n') {
+            let name = inner.trim();
+            if !name.is_empty()
+                && !out.iter().any(|n| n.to_lowercase() == name.to_lowercase())
+            {
+                out.push(name.to_string());
+            }
+        }
+        rest = &after[end + 2..];
+    }
+    out
+}
+
+/// Live (non-trashed) boards as (id, name), oldest first — the same order
+/// `list_boards` returns, so name resolution matches the old frontend pick.
+fn live_boards(conn: &Connection) -> Vec<(i64, String)> {
+    let Ok(mut stmt) = conn.prepare("SELECT id, name FROM boards WHERE deleted_at IS NULL ORDER BY id") else {
+        return Vec::new();
+    };
+    let Ok(mapped) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) else {
+        return Vec::new();
+    };
+    mapped.filter_map(|r| r.ok()).collect()
+}
+
+fn resolve_name_live(boards: &[(i64, String)], raw: &str) -> Option<(i64, String)> {
+    let key = raw.trim().to_lowercase();
+    boards
+        .iter()
+        .find(|(_, name)| name.trim().to_lowercase() == key)
+        .cloned()
+}
+
+/// Rewrite one board's outgoing link rows from its current note text.
+fn refresh_board_links(conn: &Connection, source_id: i64) {
+    let _ = conn.execute("DELETE FROM board_links WHERE source_id=?1", params![source_id]);
+    let content: String = conn
+        .query_row("SELECT content FROM notes WHERE board_id=?1", params![source_id], |r| r.get(0))
+        .unwrap_or_default();
+    if content.is_empty() {
+        return;
+    }
+    let boards = live_boards(conn);
+    for raw in parse_wikilinks(&content) {
+        let target_id = resolve_name_live(&boards, &raw).map(|(id, _)| id);
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO board_links (source_id, target_id, raw_name) VALUES (?1, ?2, ?3)",
+            params![source_id, target_id, raw],
+        );
+    }
 }
 
 /// Move every base64 `dataURL` in the canvas files map into the `images`
@@ -391,6 +485,9 @@ impl Db {
         }
         if version < 3 {
             self.migrate_to_v3(&conn)?;
+        }
+        if version < 4 {
+            self.migrate_to_v4(&conn)?;
         }
         // ensure at least one board (FTS row comes from the boards trigger)
         let count: i64 = conn
@@ -599,6 +696,42 @@ impl Db {
                 ],
             )
             .map_err(|e| e.to_string())?;
+        }
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// v3 -> v4: build the wikilink ID mapping table and populate it from
+    /// every existing note, so pre-v4 `[[Name]]` links survive renames.
+    fn migrate_to_v4(&self, conn: &Connection) -> Result<(), String> {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS board_links (
+                source_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+                target_id INTEGER REFERENCES boards(id) ON DELETE CASCADE,
+                raw_name TEXT NOT NULL,
+                PRIMARY KEY (source_id, raw_name)
+            );
+            CREATE INDEX IF NOT EXISTS idx_board_links_target ON board_links(target_id);
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        let sources: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT board_id FROM notes")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?;
+            let mut v = Vec::new();
+            for r in mapped {
+                v.push(r.map_err(|e| e.to_string())?);
+            }
+            v
+        };
+        for source_id in sources {
+            refresh_board_links(conn, source_id);
         }
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
             .map_err(|e| e.to_string())?;
@@ -1013,6 +1146,7 @@ impl Db {
         )
         .map_err(|e| e.to_string())?;
         // search_fts.note_text updated by the notes trigger (v1)
+        refresh_board_links(&conn, snap.board_id);
         Ok(snap.board_id)
     }
 
@@ -1037,8 +1171,138 @@ impl Db {
         )
         .map_err(|e| e.to_string())?;
         // search_fts.note_text maintained by triggers (v1)
+        refresh_board_links(&conn, board_id);
         Self::maybe_auto_snapshot(&conn, board_id);
         Ok(())
+    }
+
+    /// Link neighbourhood of a board (v4) for the backlinks panel. Stored
+    /// target IDs win while the target board is live; unresolved/missing
+    /// rows fall back to live name resolution, then report as missing.
+    /// Self-links are omitted (matching the pre-v4 panel semantics).
+    pub fn links_for_board(&self, board_id: i64) -> Result<BoardLinks, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let live = live_boards(&conn);
+        let stored_rows: Vec<(String, Option<i64>)> = {
+            let mut stmt = conn
+                .prepare("SELECT raw_name, target_id FROM board_links WHERE source_id=?1 ORDER BY raw_name")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map(params![board_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            let mut v = Vec::new();
+            for r in mapped {
+                v.push(r.map_err(|e| e.to_string())?);
+            }
+            v
+        };
+        let mut out: Vec<LinkOut> = Vec::new();
+        for (raw, stored_id) in stored_rows {
+            let resolved = stored_id
+                .and_then(|tid| live.iter().find(|(id, _)| *id == tid).cloned())
+                .or_else(|| resolve_name_live(&live, &raw));
+            match resolved {
+                Some((tid, tname)) if tid != board_id => {
+                    out.push(LinkOut { raw_name: raw, target_id: Some(tid), target_name: Some(tname) });
+                }
+                Some(_) => {} // self-link: omitted like the pre-v4 panel
+                None => out.push(LinkOut { raw_name: raw, target_id: None, target_name: None }),
+            }
+        }
+        let mut incoming: Vec<LinkedFrom> = Vec::new();
+        let mut seen: Vec<i64> = Vec::new();
+        // A trashed board vanishes from shelves: no backlinks reported.
+        let self_trashed: bool = conn
+            .query_row("SELECT deleted_at FROM boards WHERE id=?1", params![board_id], |r| {
+                r.get::<_, Option<i64>>(0)
+            })
+            .ok()
+            .flatten()
+            .is_some();
+        let push_in = |incoming: &mut Vec<LinkedFrom>, seen: &mut Vec<i64>, id: i64, name: String| {
+            if id != board_id && !seen.contains(&id) {
+                seen.push(id);
+                incoming.push(LinkedFrom { board_id: id, name });
+            }
+        };
+        if !self_trashed {
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT l.source_id, b.name FROM board_links l \
+                         JOIN boards b ON b.id = l.source_id \
+                         WHERE l.target_id=?1 AND b.deleted_at IS NULL ORDER BY b.name",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let mapped = stmt
+                    .query_map(params![board_id], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for r in mapped {
+                    let (id, name) = r.map_err(|e| e.to_string())?;
+                    push_in(&mut incoming, &mut seen, id, name);
+                }
+            }
+        // Rows saved while this board was trashed/missing have NULL target;
+        // include them when the raw name now resolves here.
+        let null_rows: Vec<(i64, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT source_id, raw_name FROM board_links WHERE target_id IS NULL")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            let mut v = Vec::new();
+            for r in mapped {
+                v.push(r.map_err(|e| e.to_string())?);
+            }
+            v
+        };
+        for (src, raw) in null_rows {
+            if let Some((tid, _)) = resolve_name_live(&live, &raw)
+                && tid == board_id
+                && let Some((_, sname)) = live.iter().find(|(id, _)| *id == src)
+            {
+                push_in(&mut incoming, &mut seen, src, sname.clone());
+            }
+        }
+        }
+        incoming.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(BoardLinks { out, incoming })
+    }
+
+    /// Resolve a `[[raw]]` click in `source_id`'s note to a board ID (v4):
+    /// stored mapping first (rename-proof), live name lookup as fallback.
+    pub fn resolve_wikilink(&self, source_id: i64, raw_name: &str) -> Result<Option<i64>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let live = live_boards(&conn);
+        let key = raw_name.trim().to_lowercase();
+        let mut stmt = conn
+            .prepare("SELECT raw_name, target_id FROM board_links WHERE source_id=?1")
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map(params![source_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut stored_target: Option<i64> = None;
+        for r in mapped {
+            let (raw, tid) = r.map_err(|e| e.to_string())?;
+            if raw.trim().to_lowercase() == key {
+                stored_target = tid;
+                break;
+            }
+        }
+        drop(stmt);
+        if let Some(tid) = stored_target
+            && live.iter().any(|(id, _)| *id == tid)
+        {
+            return Ok(Some(tid));
+        }
+        Ok(resolve_name_live(&live, raw_name).map(|(id, _)| id))
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<SearchHit>, String> {
@@ -1503,7 +1767,7 @@ mod tests {
         let db = Db::new(path.clone()).unwrap();
         let conn = db.conn.lock().unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, SCHEMA_VERSION);
         let (zlen, tlen): (i64, i64) = conn
             .query_row("SELECT LENGTH(canvas_z), LENGTH(canvas_json) FROM board_history", [], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap();
@@ -1593,6 +1857,121 @@ mod tests {
         drop(conn);
         assert!(db.get_canvas(legacy_id).unwrap().unwrap().contains(&url));
         db.delete_board(legacy_id).unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wikilinks_stored_by_id_survive_rename_and_trash() {
+        let (db, _p) = temp_db("wikilink");
+        let a = db.create_board("LinkSrc").unwrap();
+        let b = db.create_board("LinkDst").unwrap();
+        db.save_note(a.id, "go to [[LinkDst]] and [[Ghost Board]]").unwrap();
+        let links = db.links_for_board(a.id).unwrap();
+        assert_eq!(links.out.len(), 2);
+        let dst = links.out.iter().find(|l| l.raw_name == "LinkDst").unwrap();
+        assert_eq!(dst.target_id, Some(b.id));
+        assert_eq!(dst.target_name.as_deref(), Some("LinkDst"));
+        let ghost = links.out.iter().find(|l| l.raw_name == "Ghost Board").unwrap();
+        assert_eq!(ghost.target_id, None);
+        let inbound = db.links_for_board(b.id).unwrap();
+        assert_eq!(inbound.incoming.len(), 1);
+        assert_eq!(inbound.incoming[0].board_id, a.id);
+        assert_eq!(db.resolve_wikilink(a.id, "linkdst").unwrap(), Some(b.id));
+        // Rename the target: stored ID keeps the link (and click) working
+        // even though the note text still says the old name.
+        db.rename_board(b.id, "LinkDst Renamed").unwrap();
+        assert_eq!(db.resolve_wikilink(a.id, "LinkDst").unwrap(), Some(b.id));
+        let links = db.links_for_board(a.id).unwrap();
+        let dst = links.out.iter().find(|l| l.raw_name == "LinkDst").unwrap();
+        assert_eq!(dst.target_id, Some(b.id));
+        assert_eq!(dst.target_name.as_deref(), Some("LinkDst Renamed"));
+        let back = db.links_for_board(b.id).unwrap();
+        assert_eq!(back.incoming.len(), 1);
+        assert_eq!(back.incoming[0].board_id, a.id);
+        // Trash the target: link reports missing; restore brings it back
+        // without touching the source note.
+        db.trash_board(b.id).unwrap();
+        let links = db.links_for_board(a.id).unwrap();
+        let dst = links.out.iter().find(|l| l.raw_name == "LinkDst").unwrap();
+        assert_eq!(dst.target_id, None);
+        assert_eq!(db.resolve_wikilink(a.id, "LinkDst").unwrap(), None);
+        assert!(db.links_for_board(b.id).unwrap().incoming.is_empty());
+        db.restore_board(b.id).unwrap();
+        assert_eq!(db.resolve_wikilink(a.id, "LinkDst").unwrap(), Some(b.id));
+        // Editing the source note rewrites its mapping.
+        db.save_note(a.id, "no links anymore").unwrap();
+        assert!(db.links_for_board(a.id).unwrap().out.is_empty());
+        assert!(db.links_for_board(b.id).unwrap().incoming.is_empty());
+    }
+
+    #[test]
+    fn migrates_v3_db_links_to_v4_by_id() {
+        // Pre-v4 database: notes carry [[Name]] text, no board_links table.
+        let path = std::env::temp_dir().join(format!("whiteboard-test-{}-v3links.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+        let (src_id, dst_id);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE boards (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                    tags TEXT NOT NULL DEFAULT '[]', deleted_at INTEGER
+                );
+                CREATE TABLE canvas_snapshots (
+                    board_id INTEGER PRIMARY KEY, json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                CREATE TABLE notes (
+                    board_id INTEGER PRIMARY KEY, content TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                CREATE VIRTUAL TABLE search_fts USING fts5(
+                    board_id UNINDEXED, board_name, note_text, tokenize='porter'
+                );
+                CREATE TABLE board_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, board_id INTEGER NOT NULL,
+                    canvas_json TEXT NOT NULL DEFAULT '', note_text TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT 'auto',
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                    canvas_z BLOB, note_z BLOB, canvas_len INTEGER, note_len INTEGER
+                );
+                CREATE TABLE images (
+                    hash TEXT PRIMARY KEY, mime TEXT NOT NULL, data BLOB NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                PRAGMA user_version = 3;
+                "#,
+            )
+            .unwrap();
+            conn.execute("INSERT INTO boards (name) VALUES ('OldSrc')", []).unwrap();
+            src_id = conn.last_insert_rowid();
+            conn.execute("INSERT INTO boards (name) VALUES ('OldDst')", []).unwrap();
+            dst_id = conn.last_insert_rowid();
+            for (id, text) in [(src_id, "see [[OldDst]]"), (dst_id, "")] {
+                conn.execute(
+                    "INSERT INTO notes (board_id, content) VALUES (?1, ?2)",
+                    params![id, text],
+                )
+                .unwrap();
+            }
+        }
+        let db = Db::new(path.clone()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 4);
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM board_links", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "existing wikilink migrated");
+        drop(conn);
+        assert_eq!(db.resolve_wikilink(src_id, "OldDst").unwrap(), Some(dst_id));
+        db.rename_board(dst_id, "OldDst Renamed").unwrap();
+        assert_eq!(db.resolve_wikilink(src_id, "OldDst").unwrap(), Some(dst_id));
+        db.delete_board(src_id).unwrap();
+        db.delete_board(dst_id).unwrap();
         let _ = std::fs::remove_file(&path);
     }
 }

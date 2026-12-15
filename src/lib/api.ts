@@ -7,6 +7,9 @@ export type HistoryEntry = { id: number; board_id: number; created_at: number; l
 export type HistorySnapshot = { id: number; board_id: number; created_at: number; label: string; canvas_json: string; note_text: string };
 export type HistoryStats = { snapshots: number; total_bytes: number };
 export type PruneResult = { deleted: number; freed_bytes: number };
+export type LinkOut = { raw_name: string; target_id: number | null; target_name: string | null };
+export type LinkedFrom = { board_id: number; name: string };
+export type BoardLinks = { out: LinkOut[]; incoming: LinkedFrom[] };
 export type Settings = {
   ngl: number;
   threads: number;
@@ -29,6 +32,9 @@ export const api = {
   listTrash: () => invoke<Board[]>("list_trash"),
   setBoardTags: (id: number, tags: string[]) => invoke<string[]>("set_board_tags", { id, tags }),
   listNoteTexts: () => invoke<NoteText[]>("list_note_texts"),
+  boardLinks: (boardId: number) => invoke<BoardLinks>("board_links", { boardId }),
+  resolveWikilink: (sourceId: number, rawName: string) =>
+    invoke<number | null>("resolve_wikilink", { sourceId, rawName }),
   createSnapshot: (boardId: number, label: string) => invoke<number>("create_snapshot", { boardId, label }),
   listHistory: (boardId: number) => invoke<HistoryEntry[]>("list_history", { boardId }),
   getHistory: (id: number) => invoke<HistorySnapshot>("get_history", { id }),
