@@ -174,18 +174,54 @@ pub fn find_exe(app: &AppHandle) -> Option<std::path::PathBuf> {
     })
 }
 
-pub fn spawn(app: AppHandle, port: u16, token: String, model: std::path::PathBuf, settings: &Settings) -> Result<Sidecar, String> {
-    if !model.is_file() {
-        return Err(format!("model-not-downloaded:{}", model.display()));
+/// Everything needed to respawn the child after a failed start or crash.
+#[derive(Clone)]
+struct RespawnCtx {
+    model: std::path::PathBuf,
+    ngl: i32,
+    threads: i32,
+    ctx: i32,
+}
+
+/// Max seconds to wait for /health per start attempt before falling back
+/// (GPU layers -> CPU) or giving up.
+pub const HEALTH_TIMEOUT_SECS: u32 = 60;
+/// Max automatic restarts after a crash of a previously-healthy server.
+pub const MAX_CRASH_RESTARTS: u32 = 3;
+
+/// Exponential backoff before crash-restart attempt `attempt` (1-based):
+/// 1s, 2s, 4s, 8s, ...
+pub fn restart_backoff_secs(attempt: u32) -> u64 {
+    1u64 << attempt.saturating_sub(1).min(10)
+}
+
+fn write_pidfile(app: &AppHandle, child: &Child) -> Option<std::path::PathBuf> {
+    let pid_path = app.path().app_data_dir().ok().map(|d| d.join(PID_FILE));
+    if let Some(p) = &pid_path {
+        let _ = std::fs::write(p, child.id().to_string());
     }
-    let exe = find_exe(&app).ok_or_else(|| {
+    pid_path
+}
+
+/// Build and spawn one llama-server process with the given GPU layer count.
+/// Shared by the initial spawn and every supervisor respawn.
+fn spawn_child(
+    app: &AppHandle,
+    port: u16,
+    token: &str,
+    model: &std::path::Path,
+    ngl: i32,
+    threads: i32,
+    ctx_size: i32,
+) -> Result<Child, String> {
+    let exe = find_exe(app).ok_or_else(|| {
         "llama-server binary not found. Run scripts/fetch-llama.ps1 and restart the app.".to_string()
     })?;
     let exe_dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let mut cmd = Command::new(&exe);
-    cmd.args(["--host", "127.0.0.1", "--port", &port.to_string(), "--api-key", &token, "-m", &model.to_string_lossy(), "-c", &settings.ctx.to_string(), "--parallel", "1", "--jinja", "--metrics", "-ngl", &settings.ngl.to_string()]);
-    if settings.threads > 0 {
-        cmd.args(["--threads", &settings.threads.to_string()]);
+    cmd.args(["--host", "127.0.0.1", "--port", &port.to_string(), "--api-key", token, "-m", &model.to_string_lossy(), "-c", &ctx_size.to_string(), "--parallel", "1", "--jinja", "--metrics", "-ngl", &ngl.to_string()]);
+    if threads > 0 {
+        cmd.args(["--threads", &threads.to_string()]);
     }
     if !exe_dir.as_os_str().is_empty() {
         // llama.cpp scans the CURRENT directory for ggml backend DLLs, so
@@ -244,15 +280,65 @@ pub fn spawn(app: AppHandle, port: u16, token: String, model: std::path::PathBuf
         _ => { cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()); }
     }
     cmd.stdin(std::process::Stdio::null());
-    let child = cmd.spawn().map_err(|e| format!("failed to start llama-server: {e}"))?;
-    let pid_path = app.path().app_data_dir().ok().map(|d| d.join(PID_FILE));
-    if let Some(p) = &pid_path {
-        let _ = std::fs::write(p, child.id().to_string());
+    cmd.spawn().map_err(|e| format!("failed to start llama-server: {e}"))
+}
+
+fn clear_child(child: &Arc<Mutex<Option<Child>>>) {
+    if let Ok(mut guard) = child.lock()
+        && let Some(mut ch) = guard.take()
+    {
+        let _ = ch.kill();
+        let _ = ch.wait();
     }
+}
+
+/// Replace the child in the shared slot with a freshly spawned process
+/// (supervisor fallback / crash restart). Writes the new pidfile.
+fn respawn(
+    app: &AppHandle,
+    child: &Arc<Mutex<Option<Child>>>,
+    port: u16,
+    token: &str,
+    ctx: &RespawnCtx,
+    eff_ngl: i32,
+) -> Result<(), String> {
+    clear_child(child);
+    let new_child = spawn_child(app, port, token, &ctx.model, eff_ngl, ctx.threads, ctx.ctx)?;
+    let _ = write_pidfile(app, &new_child);
+    if let Ok(mut guard) = child.lock() {
+        *guard = Some(new_child);
+    }
+    Ok(())
+}
+
+/// Sleep in short steps so an intentional kill (slot cleared by
+/// restart_sidecar) stops the supervisor promptly. False when gone.
+fn sleep_unless_gone(child: &Arc<Mutex<Option<Child>>>, secs: u64) -> bool {
+    for _ in 0..(secs * 5) {
+        if matches!(child_state(child), ChildState::Gone) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    !matches!(child_state(child), ChildState::Gone)
+}
+
+pub fn spawn(app: AppHandle, port: u16, token: String, model: std::path::PathBuf, settings: &Settings) -> Result<Sidecar, String> {
+    if !model.is_file() {
+        return Err(format!("model-not-downloaded:{}", model.display()));
+    }
+    let ctx = RespawnCtx {
+        model: model.clone(),
+        ngl: settings.ngl,
+        threads: settings.threads,
+        ctx: settings.ctx,
+    };
+    let child = spawn_child(&app, port, &token, &model, settings.ngl, settings.threads, settings.ctx)?;
+    let pid_path = write_pidfile(&app, &child);
     let sc = Sidecar { child: Arc::new(Mutex::new(Some(child))), port, token: token.clone(), pid_path };
     let app2 = app.clone();
     let child_ref = sc.child.clone();
-    std::thread::spawn(move || watchdog(app2, child_ref, port, token));
+    std::thread::spawn(move || watchdog(app2, child_ref, port, token, ctx));
     let _ = app.emit("llm:status", LlmStatus { state: "loading".into(), port, tokens_per_sec: None, message: None });
     Ok(sc)
 }
@@ -286,32 +372,40 @@ fn child_state(child: &Arc<Mutex<Option<Child>>>) -> ChildState {
     }
 }
 
-/// Polls health until ready (emitting loading/ready), then keeps watching:
-/// reports generation tok/s from /metrics and errors if the child exits or
-/// stops responding. Exits silently when the child slot is cleared
-/// (kill/restart replaced this sidecar).
-fn watchdog(app: AppHandle, child: Arc<Mutex<Option<Child>>>, port: u16, token: String) {
+fn exit_reason(code: Option<i32>) -> String {
+    format!("exited unexpectedly (code {})", code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into()))
+}
+
+/// Supervisor thread for one spawned sidecar:
+///
+/// - Startup: poll /health. If the child exits or never becomes healthy
+///   within HEALTH_TIMEOUT_SECS, first retry on CPU (drop GPU layers to 0,
+///   the OOM fallback), then give up with an error status.
+/// - Ready: poll /metrics for tok/s. On crash/unresponsiveness, auto-restart
+///   with exponential backoff (1s/2s/4s), at most MAX_CRASH_RESTARTS times,
+///   emitting a visible status message each time; the counter resets once
+///   the restarted server answers metrics successfully again.
+/// - Exits silently when the child slot is cleared (restart_sidecar
+///   replaced this sidecar intentionally).
+fn watchdog(app: AppHandle, child: Arc<Mutex<Option<Child>>>, port: u16, token: String, mut ctx: RespawnCtx) {
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()
         .unwrap_or_else(|_| reqwest::blocking::Client::new());
-    let mut ready = false;
-    let mut waited_secs = 0u32;
-    let mut health_fails = 0u32;
+    let mut eff_ngl = ctx.ngl;
+    let mut ever_ready = false;
+    let mut crash_restarts: u32 = 0;
     let mut last_tps: Option<f64> = None;
-    loop {
-        match child_state(&child) {
-            ChildState::Gone => return,
-            ChildState::Exited(code) => {
-                emit_status(&app, "error", port, Some(format!(
-                    "llama-server exited unexpectedly (code {}). Common causes: out of GPU/CPU memory (lower GPU layers or context in Settings), or the port was taken. See llama-server.log in the data folder.",
-                    code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into())
-                )));
-                return;
+
+    'supervise: loop {
+        // ---- Phase A: wait for the child to become healthy ----
+        let mut waited_secs = 0u32;
+        let start_failure: Option<String> = loop {
+            match child_state(&child) {
+                ChildState::Gone => return,
+                ChildState::Exited(code) => break Some(exit_reason(code)),
+                ChildState::Alive => {}
             }
-            ChildState::Alive => {}
-        }
-        if !ready {
             waited_secs += 1;
             let healthy = client
                 .get(format!("http://127.0.0.1:{port}/health"))
@@ -320,41 +414,106 @@ fn watchdog(app: AppHandle, child: Arc<Mutex<Option<Child>>>, port: u16, token: 
                 .map(|r| r.status().is_success())
                 .unwrap_or(false);
             if healthy {
-                ready = true;
-                let _ = app.emit("llm:status", LlmStatus { state: "ready".into(), port, tokens_per_sec: last_tps, message: None });
-            } else if waited_secs >= 120 {
-                emit_status(&app, "error", port, Some("llama-server did not become healthy within 120s".into()));
-                return;
-            } else {
-                let _ = app.emit("llm:status", LlmStatus { state: "loading".into(), port, tokens_per_sec: None, message: None });
+                break None;
             }
+            if waited_secs >= HEALTH_TIMEOUT_SECS {
+                break Some(format!("did not become healthy within {HEALTH_TIMEOUT_SECS}s"));
+            }
+            let _ = app.emit("llm:status", LlmStatus { state: "loading".into(), port, tokens_per_sec: None, message: None });
             std::thread::sleep(std::time::Duration::from_secs(1));
-            continue;
-        }
-        // Ready: poll metrics every 5s for tok/s and responsiveness.
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        match client
-            .get(format!("http://127.0.0.1:{port}/metrics"))
-            .bearer_auth(&token)
-            .timeout(std::time::Duration::from_secs(2))
-            .send()
-        {
-            Ok(resp) if resp.status().is_success() => {
-                health_fails = 0;
-                if let Ok(text) = resp.text()
-                    && let Some(tps) = parse_predicted_tokens_seconds(&text)
-                {
-                    last_tps = Some(tps);
-                }
-                let _ = app.emit("llm:status", LlmStatus { state: "ready".into(), port, tokens_per_sec: last_tps, message: None });
-            }
-            _ => {
-                health_fails += 1;
-                if health_fails >= 3 {
-                    emit_status(&app, "error", port, Some("llama-server stopped responding".into()));
+        };
+        if let Some(reason) = start_failure {
+            // OOM/startup fallback: retry once on CPU before giving up.
+            if eff_ngl > 0 {
+                let from = eff_ngl;
+                eff_ngl = 0;
+                ctx.ngl = 0;
+                emit_status(&app, "loading", port, Some(format!(
+                    "llama-server failed to start with {from} GPU layers ({reason}); retrying on CPU (0 layers)…"
+                )));
+                if let Err(e) = respawn(&app, &child, port, &token, &ctx, eff_ngl) {
+                    emit_status(&app, "error", port, Some(format!("failed to restart llama-server on CPU: {e}")));
                     return;
                 }
+                continue 'supervise;
             }
+            // A previously healthy server that now fails to come back counts
+            // against the crash-restart budget.
+            if ever_ready && crash_restarts < MAX_CRASH_RESTARTS {
+                crash_restarts += 1;
+                let backoff = restart_backoff_secs(crash_restarts);
+                emit_status(&app, "loading", port, Some(format!(
+                    "llama-server {reason}. Auto-restart {crash_restarts}/{MAX_CRASH_RESTARTS} in {backoff}s…"
+                )));
+                if !sleep_unless_gone(&child, backoff) {
+                    return;
+                }
+                if let Err(e) = respawn(&app, &child, port, &token, &ctx, eff_ngl) {
+                    emit_status(&app, "error", port, Some(format!("failed to auto-restart llama-server: {e}")));
+                    return;
+                }
+                continue 'supervise;
+            }
+            emit_status(&app, "error", port, Some(format!(
+                "llama-server {reason}. Common causes: out of GPU/CPU memory (lower GPU layers or context in Settings), or the port was taken. See llama-server.log in the data folder."
+            )));
+            return;
+        }
+        ever_ready = true;
+        let _ = app.emit("llm:status", LlmStatus { state: "ready".into(), port, tokens_per_sec: last_tps, message: None });
+
+        // ---- Phase B: watch metrics while ready ----
+        let mut health_fails = 0u32;
+        let crash_reason: String = loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            match child_state(&child) {
+                ChildState::Gone => return,
+                ChildState::Exited(code) => break exit_reason(code),
+                ChildState::Alive => {}
+            }
+            match client
+                .get(format!("http://127.0.0.1:{port}/metrics"))
+                .bearer_auth(&token)
+                .timeout(std::time::Duration::from_secs(2))
+                .send()
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    health_fails = 0;
+                    // Demonstrably serving again: reset the restart budget.
+                    crash_restarts = 0;
+                    if let Ok(text) = resp.text()
+                        && let Some(tps) = parse_predicted_tokens_seconds(&text)
+                    {
+                        last_tps = Some(tps);
+                    }
+                    let _ = app.emit("llm:status", LlmStatus { state: "ready".into(), port, tokens_per_sec: last_tps, message: None });
+                }
+                _ => {
+                    health_fails += 1;
+                    if health_fails >= 3 {
+                        break "stopped responding".to_string();
+                    }
+                }
+            }
+        };
+        if crash_restarts >= MAX_CRASH_RESTARTS {
+            emit_status(&app, "error", port, Some(format!(
+                "llama-server {crash_reason} after {MAX_CRASH_RESTARTS} auto-restarts. Common causes: out of GPU/CPU memory (lower GPU layers or context in Settings). See llama-server.log in the data folder, or click Restart to try again."
+            )));
+            return;
+        }
+        crash_restarts += 1;
+        let backoff = restart_backoff_secs(crash_restarts);
+        eprintln!("whiteboard: llama-server {crash_reason}; auto-restart {crash_restarts}/{MAX_CRASH_RESTARTS} in {backoff}s");
+        emit_status(&app, "loading", port, Some(format!(
+            "llama-server {crash_reason}. Auto-restart {crash_restarts}/{MAX_CRASH_RESTARTS} in {backoff}s…"
+        )));
+        if !sleep_unless_gone(&child, backoff) {
+            return;
+        }
+        if let Err(e) = respawn(&app, &child, port, &token, &ctx, eff_ngl) {
+            emit_status(&app, "error", port, Some(format!("failed to auto-restart llama-server: {e}")));
+            return;
         }
     }
 }
@@ -395,6 +554,14 @@ mod tests {
         assert!(is_llama_tasklist_output("LLAMA-SERVER-X86_64-PC-WINDOWS-MSVC.EXE 1"));
         assert!(!is_llama_tasklist_output("INFO: No tasks are running which match the specified criteria."));
         assert!(!is_llama_tasklist_output("notepad.exe 999 Console"));
+    }
+
+    #[test]
+    fn crash_restart_backoff_is_exponential() {
+        assert_eq!(restart_backoff_secs(1), 1);
+        assert_eq!(restart_backoff_secs(2), 2);
+        assert_eq!(restart_backoff_secs(3), 4);
+        assert_eq!(restart_backoff_secs(0), 1);
     }
 
     #[test]

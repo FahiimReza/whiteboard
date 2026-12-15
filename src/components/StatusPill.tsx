@@ -39,7 +39,7 @@ export default function StatusPill() {
       <span className="truncate">
         AI: {LABELS[s.state] ?? s.state}
         {s.tokens_per_sec ? ` ${s.tokens_per_sec.toFixed(1)} tok/s` : ""}
-        {s.state === "error" && s.message ? ` — ${s.message}` : ""}
+        {s.message && s.state !== "ready" ? ` — ${s.message}` : ""}
       </span>
       <button
         className="border border-white/60 rounded px-1.5 py-0.5 shrink-0 disabled:opacity-50"
