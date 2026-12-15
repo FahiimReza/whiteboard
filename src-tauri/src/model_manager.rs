@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const MODEL_URL: &str = "https://huggingface.co/bartowski/Qwen_Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen_Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
 pub const MODEL_SHA256: &str = "2fde00ce69dd4899c70d020845e2638353015bba0fdf161b3eb965f2bca4464e";
@@ -69,6 +70,26 @@ pub const MODELS: &[ModelSpec] = &[
             ModelFileSpec {
                 url: "https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf",
                 file: "Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf",
+                bytes: 629_246_976,
+                sha256: "6807ede61d570bb86ba34b756a0fa109edc33668604de867c6ea6d8f1d631903",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "bonsai-25-27b",
+        name: "Bonsai 2.5 27B Vision (latest)",
+        description: "PrismML Bonsai 2.5 ternary vision-language flagship (qwen35 arch, 262144 ctx, stock Q2_0 GGUF + Q8_0 projector). Current best Bonsai; needs ~10 GB RAM/VRAM. Sizes/SHAs verified against the HF blobs API 2026-12-15.",
+        vision: true,
+        files: &[
+            ModelFileSpec {
+                url: "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/main/Ternary-Bonsai-2.5-27B-Q2_0.gguf",
+                file: "Ternary-Bonsai-2.5-27B-Q2_0.gguf",
+                bytes: 7_673_194_848,
+                sha256: "84496171ca79d4d33fb45612a2afd8303ec494baf916281023b7dc9cb3b3b9fa",
+            },
+            ModelFileSpec {
+                url: "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/main/Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf",
+                file: "Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf",
                 bytes: 629_246_976,
                 sha256: "6807ede61d570bb86ba34b756a0fa109edc33668604de867c6ea6d8f1d631903",
             },
@@ -165,19 +186,56 @@ pub fn active_spec(active_model: &str) -> &'static ModelSpec {
     spec(active_model).unwrap_or(&MODELS[0])
 }
 
+/// Native context length for catalog ids where it is known (GGUF header /
+/// model card); used as the registry `ctx` + UI badge, not a spawn arg.
+pub fn spec_ctx(id: &str) -> Option<u64> {
+    match id {
+        "bonsai-25-27b" => Some(262144),
+        "bonsai-2-27b" | "bonsai-2-9b" | "bonsai-2-4b" | "bonsai-2-2b" => Some(262144),
+        _ => None,
+    }
+}
+
+/// Cancel flag for the in-flight download (catalog or HF pack). Set by the
+/// `cancel_download` command; checked between chunks; `.part` is kept so a
+/// later download resumes.
+pub static DOWNLOAD_CANCEL: AtomicBool = AtomicBool::new(false);
+
+pub fn cancel_download() {
+    DOWNLOAD_CANCEL.store(true, Ordering::SeqCst);
+}
+
+pub fn reset_cancel() {
+    DOWNLOAD_CANCEL.store(false, Ordering::SeqCst);
+}
+
+/// One file to download (catalog or user-chosen HF pack member).
+pub struct DownloadJobFile {
+    pub url: String,
+    /// Destination file name inside `models/`.
+    pub file: String,
+    pub bytes: u64,
+    pub sha256: Option<String>,
+}
+
+pub fn models_dir(dir: &Path) -> PathBuf {
+    dir.join("models")
+}
+
+pub fn part_path_in(dir: &Path, file: &str) -> PathBuf {
+    dir.join("models").join(format!("{file}.part"))
+}
+
+pub fn part_len_in(dir: &Path, file: &str) -> u64 {
+    std::fs::metadata(part_path_in(dir, file)).map(|m| m.len()).unwrap_or(0)
+}
+
 pub fn file_path(dir: &Path, f: &ModelFileSpec) -> PathBuf {
     dir.join("models").join(f.file)
 }
 
 fn part_path_for(dir: &Path, f: &ModelFileSpec) -> PathBuf {
     dir.join("models").join(format!("{}.part", f.file))
-}
-
-/// True when every file of the spec is present with its exact size.
-pub fn spec_downloaded(dir: &Path, spec: &ModelSpec) -> bool {
-    spec.files.iter().all(|f| {
-        std::fs::metadata(file_path(dir, f)).map(|m| m.len() == f.bytes).unwrap_or(false)
-    })
 }
 
 /// Vision projector path when the spec has one and it is downloaded.
@@ -189,15 +247,6 @@ pub fn mmproj_path(dir: &Path, spec: &ModelSpec) -> Option<PathBuf> {
     } else {
         None
     }
-}
-
-/// Delete a model's files (and any partial downloads).
-pub fn delete_spec_files(dir: &Path, spec: &ModelSpec) -> Result<(), String> {
-    for f in spec.files {
-        let _ = std::fs::remove_file(file_path(dir, f));
-        let _ = std::fs::remove_file(part_path_for(dir, f));
-    }
-    Ok(())
 }
 
 pub fn part_len_for(dir: &Path, f: &ModelFileSpec) -> u64 {
@@ -246,7 +295,7 @@ pub fn free_space(_path: &Path) -> Result<u64, String> {
     Ok(u64::MAX)
 }
 
-fn check_free_space_for(dir: &Path, needed: u64) -> Result<(), String> {
+pub fn check_free_space_for(dir: &Path, needed: u64) -> Result<(), String> {
     let free = free_space(dir)?;
     if free < needed {
         return Err(format!(
@@ -312,38 +361,66 @@ pub fn remember_verified(path: &Path) {
     }
 }
 
-/// Download (resumably) one catalog file. `base`/`total_all` map this
-/// file's progress onto the whole-model progress reported to the UI.
-fn download_file(
+/// SHA-256 hex of a file (public wrapper for import/HF flows).
+pub fn file_sha256(path: &Path) -> Result<String, String> {
+    sha256_of(path)
+}
+
+/// Download (resumably, cancellably) one file. `base`/`total_all` map this
+/// file's progress onto the whole-pack progress reported to the UI.
+/// Returns the file's SHA-256 (verified when `sha256` is known, computed
+/// and returned otherwise so the caller can record it).
+#[allow(clippy::too_many_arguments)]
+pub fn download_one(
     dir: &Path,
-    f: &ModelFileSpec,
+    job: &DownloadJobFile,
+    token: Option<&str>,
+    cancel: &AtomicBool,
     base: u64,
     total_all: u64,
     progress: &dyn Fn(u64, u64),
-) -> Result<(), String> {
-    let target = file_path(dir, f);
-    if target.is_file()
-        && std::fs::metadata(&target).map(|m| m.len() == f.bytes).unwrap_or(false)
-        && verify_model(&target, f.sha256).unwrap_or(false)
-    {
-        progress(base + f.bytes, total_all);
-        return Ok(());
+) -> Result<String, String> {
+    let target = models_dir(dir).join(&job.file);
+    let size_matches = target.is_file()
+        && std::fs::metadata(&target).map(|m| m.len() == job.bytes).unwrap_or(false);
+    if size_matches {
+        match &job.sha256 {
+            Some(expected) if verify_model(&target, expected).unwrap_or(false) => {
+                progress(base + job.bytes, total_all);
+                return Ok(expected.clone());
+            }
+            Some(_) => {
+                // Present but wrong hash: fall through and re-download.
+                let _ = std::fs::remove_file(&target);
+            }
+            None => {
+                let hex = sha256_of(&target)?;
+                remember_verified(&target);
+                progress(base + job.bytes, total_all);
+                return Ok(hex);
+            }
+        }
     }
     if target.is_file() {
-        std::fs::remove_file(&target).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&target);
     }
 
     // Resume support: keep a leftover `.part` and request the remainder.
-    let part = part_path_for(dir, f);
-    let mut have = part_len_for(dir, f);
-    if have > f.bytes {
+    let part = part_path_in(dir, &job.file);
+    let mut have = part_len_in(dir, &job.file);
+    if have > job.bytes {
         let _ = std::fs::remove_file(&part);
         have = 0;
     }
     let mut downloaded = have;
-    if have < f.bytes {
+    if have < job.bytes {
         let client = Client::new();
-        let mut req = client.get(f.url);
+        let mut req = client.get(&job.url);
+        if let Some(t) = token {
+            // Sent only to the initial HF host; reqwest does not forward
+            // Authorization across the redirect to the file CDN.
+            req = req.header("Authorization", format!("Bearer {t}"));
+        }
         if have > 0 {
             req = req.header(RANGE, format!("bytes={have}-"));
         }
@@ -364,7 +441,7 @@ fn download_file(
         } else if remaining > 0 {
             remaining
         } else {
-            f.bytes
+            job.bytes
         };
         let mut file = if resumed {
             std::fs::OpenOptions::new()
@@ -380,6 +457,10 @@ fn download_file(
         let mut buf = [0u8; 65536];
         let mut reader = resp;
         loop {
+            if cancel.load(Ordering::SeqCst) {
+                drop(file);
+                return Err("cancelled".to_string());
+            }
             let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
             if n == 0 {
                 break;
@@ -396,21 +477,40 @@ fn download_file(
                 "Download interrupted at {:.0} of {:.0} MB in {}. Press Download again to continue from where it stopped.",
                 downloaded as f64 / 1e6,
                 total as f64 / 1e6,
-                f.file
+                job.file
             ));
         }
     }
     let hex = sha256_of(&part)?;
-    if hex != f.sha256 {
+    if let Some(expected) = &job.sha256
+        && *expected != hex
+    {
         let _ = std::fs::remove_file(&part);
         return Err(format!(
             "{} failed its integrity check (SHA-256 mismatch) and the partial file was discarded. Press Download again.",
-            f.file
+            job.file
         ));
     }
     std::fs::rename(&part, &target).map_err(|e| e.to_string())?;
     remember_verified(&target);
-    progress(base + f.bytes, total_all);
+    progress(base + job.bytes, total_all);
+    Ok(hex)
+}
+
+fn download_file(
+    dir: &Path,
+    f: &ModelFileSpec,
+    base: u64,
+    total_all: u64,
+    progress: &dyn Fn(u64, u64),
+) -> Result<(), String> {
+    let job = DownloadJobFile {
+        url: f.url.to_string(),
+        file: f.file.to_string(),
+        bytes: f.bytes,
+        sha256: Some(f.sha256.to_string()),
+    };
+    download_one(dir, &job, None, &DOWNLOAD_CANCEL, base, total_all, progress)?;
     Ok(())
 }
 
@@ -420,6 +520,7 @@ pub fn download_spec(
     spec: &'static ModelSpec,
     progress: impl Fn(u64, u64),
 ) -> Result<(), String> {
+    reset_cancel();
     let models_dir = dir.join("models");
     std::fs::create_dir_all(&models_dir).map_err(|e| e.to_string())?;
     // Needed: remaining bytes of every not-yet-complete file + headroom.
@@ -475,10 +576,11 @@ mod tests {
 
     #[test]
     fn free_space_check_passes_with_room() {
-        // The dev machine has well over 3 GB free; the check must not
-        // spuriously fail there.
+        // Modest headroom: must not spuriously fail on a nearly-full dev
+        // disk (was 3 GB; the C: volume has been below that since the
+        // release-build artifacts accumulated).
         let d = temp_dir("check");
-        assert!(check_free_space_for(&d, 3_000_000_000).is_ok());
+        assert!(check_free_space_for(&d, 100_000_000).is_ok());
         let _ = std::fs::remove_dir_all(&d);
     }
 

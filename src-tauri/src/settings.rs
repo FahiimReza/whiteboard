@@ -64,7 +64,16 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn clamped(mut self) -> Self {
+    /// Catalog-only clamp (kept for tests); runtime loads use `clamp_with`
+    /// so registry (user-added) model ids survive.
+    #[allow(dead_code)]
+    pub fn clamped(self) -> Self {
+        self.clamp_with(|id| crate::model_manager::spec(id).is_some())
+    }
+
+    /// Like `clamped`, but the active-model check also accepts registry ids
+    /// (user-added HF/local models are not in the compile-time catalog).
+    pub fn clamp_with<F: Fn(&str) -> bool>(mut self, known_model: F) -> Self {
         self.ngl = self.ngl.clamp(0, 999);
         self.threads = self.threads.clamp(0, 64);
         self.ctx = self.ctx.clamp(512, 131072);
@@ -75,7 +84,7 @@ impl Settings {
             && d.trim().is_empty() {
                 self.data_dir = None;
             }
-        if crate::model_manager::spec(&self.active_model).is_none() {
+        if !known_model(&self.active_model) {
             self.active_model = default_active_model();
         }
         self
@@ -97,7 +106,14 @@ pub fn settings_path(dir: &std::path::Path) -> PathBuf {
 
 pub fn load(dir: &std::path::Path) -> Settings {
     match std::fs::read(settings_path(dir)) {
-        Ok(bytes) => serde_json::from_slice::<Settings>(&bytes).map(|s| s.clamped()).unwrap_or_default(),
+        Ok(bytes) => serde_json::from_slice::<Settings>(&bytes)
+            .map(|s| {
+                s.clamp_with(|id| {
+                    crate::model_manager::spec(id).is_some()
+                        || crate::model_store::load_or_migrate(dir).get(id).is_some()
+                })
+            })
+            .unwrap_or_default(),
         Err(_) => Settings::default(),
     }
 }

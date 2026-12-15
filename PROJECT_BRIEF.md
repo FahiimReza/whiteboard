@@ -47,7 +47,7 @@ one model. Multi-user, sync, and collaboration are **not** present in any form.
 | Bundled sidecar | `llama-server` stub exe 10,240 bytes + 30 DLLs totalling 62,869,504 bytes (in `resources/`) |
 | Model (downloaded at runtime, not bundled) | 2,497,280,736 bytes on user disk |
 | Feature checklist | 29/30 DONE, 1 BLOCKED (voice notes); Skills rows 31–38 DONE (unit-verified; Math path also LIVE-verified) — see §6 / `FEATURES.md` |
-| Tests | 190 frontend + 35 Rust, all passing; clippy clean (re-run 2026-12-15 during the Skills round). |
+| Tests | 213 frontend (26 files) + 53 Rust, all passing; clippy clean (AI Co-Pilot v2 Stage 1, 2026-12-16). |
 
 ---
 

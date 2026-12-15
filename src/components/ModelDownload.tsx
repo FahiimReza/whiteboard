@@ -13,6 +13,7 @@ export default function ModelDownload() {
   const [partBytes, setPartBytes] = useState(0);
   const [modelId, setModelId] = useState("qwen3-4b");
   const [modelFile, setModelFile] = useState("");
+  const [activeName, setActiveName] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -24,7 +25,13 @@ export default function ModelDownload() {
           setPartBytes(info.part_bytes);
           setModelId(info.id || "qwen3-4b");
           setModelFile(info.file || "");
-          if (info.exists && info.verified) setState("done");
+          if (info.exists && info.verified) {
+            setState("done");
+            api.listModels().then((list) => {
+              const a = list.find((m) => m.active);
+              if (a) setActiveName(a.name);
+            }).catch(() => undefined);
+          }
           else if (info.exists) setState((s) => (s === "downloading" ? s : "corrupt"));
           else setState((s) => (s === "downloading" || s === "error" ? s : "missing"));
         })
@@ -72,7 +79,23 @@ export default function ModelDownload() {
     }
   };
 
-  if (state === "checking" || state === "done") return null;
+  if (state === "checking") return null;
+
+  if (state === "done") {
+    return (
+      <div className="rounded-xl border border-slate-200/80 dark:border-[#262C36] bg-slate-50 dark:bg-[#181C22] p-2.5 flex items-center justify-between gap-2 text-xs">
+        <span className="min-w-0 truncate text-slate-600 dark:text-slate-300">
+          AI model: <b className="text-slate-800 dark:text-slate-100">{activeName || modelId}</b>
+        </span>
+        <button
+          className="shrink-0 border rounded px-2 py-1 text-xs cursor-pointer"
+          onClick={() => window.dispatchEvent(new CustomEvent("wb:open-settings"))}
+        >
+          Manage models
+        </button>
+      </div>
+    );
+  }
 
   const pct = progress.total > 0 ? Math.min(100, Math.round((progress.downloaded / progress.total) * 100)) : 0;
 

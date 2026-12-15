@@ -21,6 +21,22 @@ export type Settings = {
   active_model?: string;
 };
 export type ModelInfo = { path: string; exists: boolean; verified: boolean; file: string; part_bytes: number; id: string; vision: boolean };
+export type ModelSettings = {
+  ctx?: number | null;
+  ngl?: number | null;
+  threads?: number | null;
+  flash_attn?: string | null;
+  temperature?: number | null;
+  top_p?: number | null;
+  top_k?: number | null;
+  min_p?: number | null;
+  presence_penalty?: number | null;
+  thinking?: string | null;
+  reasoning_budget?: number | null;
+  mmproj_path?: string | null;
+};
+export type ModelTestResult = { status: string; detail: string; at: string };
+export type ModelFileInfo = { name: string; role: string; size: number };
 export type ModelListItem = {
   id: string;
   name: string;
@@ -30,7 +46,32 @@ export type ModelListItem = {
   active: boolean;
   size_bytes: number;
   part_bytes: number;
+  source_type: string;
+  source_repo: string | null;
+  license: string | null;
+  ctx: number | null;
+  quant: string | null;
+  reasoning: boolean;
+  disk_bytes: number;
+  path: string;
+  last_used: string | null;
+  last_test: ModelTestResult | null;
+  compat: boolean | null;
+  compat_reason: string | null;
+  settings: ModelSettings;
+  files: ModelFileInfo[];
 };
+export type HardwareSnapshot = {
+  ram_bytes: number;
+  ram_free_bytes: number;
+  logical_cores: number;
+  gpu_name: string | null;
+  gpu_vram_bytes: number | null;
+};
+export type RecommendedDefaults = { ngl: number; ctx: number; threads: number; note: string };
+export type HfSearchHit = { id: string; downloads?: number | null; gated: boolean; pipeline_tag?: string | null };
+export type HfFile = { name: string; size: number; sha256?: string | null };
+export type HfRepo = { id: string; gated: boolean; license?: string | null; files: HfFile[] };
 export type SaveSettingsResult = { settings: Settings; restart_error: string | null };
 
 export const api = {
@@ -63,6 +104,22 @@ export const api = {
   downloadModel: (id: string) => invoke<void>("download_model", { id }),
   deleteModel: (id: string) => invoke<void>("delete_model", { id }),
   setActiveModel: (id: string) => invoke<SaveSettingsResult>("set_active_model", { id }),
+  renameModel: (id: string, name: string) => invoke<void>("rename_model", { id, name }),
+  updateModelSettings: (id: string, newSettings: ModelSettings) =>
+    invoke<void>("update_model_settings", { id, newSettings }),
+  getHardware: () => invoke<HardwareSnapshot>("get_hardware"),
+  recommendedDefaults: (id: string) => invoke<RecommendedDefaults>("recommended_defaults", { id }),
+  cancelDownload: () => invoke<void>("cancel_download"),
+  setHfToken: (token: string) => invoke<void>("set_hf_token", { token }),
+  hasHfToken: () => invoke<boolean>("has_hf_token"),
+  clearHfToken: () => invoke<void>("clear_hf_token"),
+  hfSearch: (query: string) => invoke<HfSearchHit[]>("hf_search", { query }),
+  hfRepoFiles: (repo: string) => invoke<HfRepo>("hf_repo_files", { repo }),
+  hfDownloadPack: (args: { repo: string; name: string; license: string | null; files: { name: string; size: number; sha256: string | null }[] }) =>
+    invoke<string>("hf_download_pack", args),
+  importLocalModel: (modelPath: string, mmprojPath: string | null) =>
+    invoke<string>("import_local_model", { modelPath, mmprojPath }),
+  runCoherenceTest: () => invoke<ModelTestResult>("run_coherence_test"),
   getSettings: () => invoke<Settings>("get_settings"),
   dbLocked: () => invoke<boolean>("db_locked"),
   unlockDatabase: (passphrase: string) => invoke<void>("unlock_database", { passphrase }),

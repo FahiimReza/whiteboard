@@ -1,8 +1,11 @@
 mod db;
 mod enc;
+mod gguf;
 mod hardware;
+mod hf;
 mod llm_sidecar;
 mod model_manager;
+mod model_store;
 mod settings;
 
 use db::Db;
@@ -161,6 +164,16 @@ struct DownloadProgress {
     id: String,
     downloaded: u64,
     total: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed_bps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eta_secs: Option<f64>,
+}
+
+impl DownloadProgress {
+    fn plain(id: String, downloaded: u64, total: u64) -> Self {
+        Self { id, downloaded, total, speed_bps: None, eta_secs: None }
+    }
 }
 
 fn app_data(app: &AppHandle) -> Result<std::path::PathBuf, String> {
@@ -183,6 +196,87 @@ fn active_spec(settings: &settings::Settings) -> &'static model_manager::ModelSp
     model_manager::active_spec(&settings.active_model)
 }
 
+/// A model resolved for spawn: registry entry when present (the norm after
+/// migration), compile-time catalog spec as fallback.
+struct ResolvedModel {
+    id: String,
+    vision: bool,
+    main: std::path::PathBuf,
+    mmproj: Option<std::path::PathBuf>,
+    main_sha256: Option<String>,
+    entry: Option<model_store::ModelEntry>,
+}
+
+fn resolve_model(dir: &std::path::Path, settings: &settings::Settings) -> ResolvedModel {
+    let reg = model_store::load_or_migrate(dir);
+    if let Some(entry) = reg.get(&settings.active_model).cloned() {
+        let main_file = entry.main_file().cloned();
+        let main = main_file
+            .as_ref()
+            .map(|f| model_store::file_abs(dir, f))
+            .unwrap_or_else(|| dir.join("models"));
+        // Per-model mmproj override wins; otherwise the registered mmproj
+        // file when present at its recorded size (presence-only when 0).
+        let mmproj = match &entry.settings.mmproj_path {
+            Some(p) if !p.trim().is_empty() => {
+                let pp = std::path::PathBuf::from(p);
+                let abs = if pp.is_absolute() { pp } else { dir.join("models").join(pp) };
+                abs.is_file().then_some(abs)
+            }
+            _ => entry.mmproj_file().and_then(|f| {
+                let abs = model_store::file_abs(dir, f);
+                let ok = std::fs::metadata(&abs)
+                    .map(|m| f.size == 0 || m.len() == f.size)
+                    .unwrap_or(false);
+                ok.then_some(abs)
+            }),
+        };
+        return ResolvedModel {
+            id: entry.id.clone(),
+            vision: entry.capabilities.vision,
+            main,
+            mmproj,
+            main_sha256: main_file.and_then(|f| f.sha256),
+            entry: Some(entry),
+        };
+    }
+    let spec = active_spec(settings);
+    ResolvedModel {
+        id: spec.id.to_string(),
+        vision: spec.vision,
+        main: model_manager::file_path(dir, spec.main_file()),
+        mmproj: model_manager::mmproj_path(dir, spec),
+        main_sha256: Some(spec.main_file().sha256.to_string()),
+        entry: None,
+    }
+}
+
+/// Global settings with per-model ngl/threads/ctx overrides applied.
+fn effective_settings(global: &settings::Settings, entry: Option<&model_store::ModelEntry>) -> settings::Settings {
+    let mut s = global.clone();
+    if let Some(e) = entry {
+        if let Some(v) = e.settings.ngl { s.ngl = v; }
+        if let Some(v) = e.settings.threads { s.threads = v; }
+        if let Some(v) = e.settings.ctx { s.ctx = v; }
+    }
+    s
+}
+
+fn spawn_opts_for(entry: Option<&model_store::ModelEntry>) -> llm_sidecar::SpawnOpts {
+    let Some(e) = entry else { return llm_sidecar::SpawnOpts::default() };
+    let ms = &e.settings;
+    llm_sidecar::SpawnOpts {
+        flash_attn: ms.flash_attn.clone(),
+        temperature: ms.temperature,
+        top_p: ms.top_p,
+        top_k: ms.top_k,
+        min_p: ms.min_p,
+        presence_penalty: ms.presence_penalty,
+        thinking: ms.thinking.clone(),
+        reasoning_budget: ms.reasoning_budget,
+    }
+}
+
 /// Record a failed sidecar start in managed state (placeholder when none
 /// exists yet, otherwise patch port/token so llm_info stays answerable).
 fn sidecar_failed(app: &AppHandle, port: u16, token: String) {
@@ -197,35 +291,47 @@ fn sidecar_failed(app: &AppHandle, port: u16, token: String) {
 }
 
 /// (Re)spawn the sidecar with the given settings, replacing any running
-/// child. Returns Err (without killing a working sidecar if the new spawn
-/// target is invalid is avoided by checking inputs first via spawn()).
+/// child. Non-transactional path used at startup and by plain settings
+/// saves; model SWITCHING goes through `switch_model_transactional`.
 fn restart_sidecar(app: &AppHandle, settings: &settings::Settings) -> Result<(), String> {
     let dir = resolve_data_dir(app)?;
-    let spec = active_spec(settings);
-    let model = model_manager::file_path(&dir, spec.main_file());
-    let mmproj = model_manager::mmproj_path(&dir, spec);
+    let resolved = resolve_model(&dir, settings);
+    let model = resolved.main.clone();
+    let mmproj = resolved.mmproj.clone();
     let port = free_port();
     let token = random_token();
     // Verify the model before spawning (cached by size+mtime, so this is
     // free after the first check in this process). On mismatch, do not
     // start the sidecar; the UI offers a re-download.
     if model.is_file() {
-        match model_manager::verify_model(&model, spec.main_file().sha256) {
-            Ok(true) => {}
-            Ok(false) => {
-                let msg = "The downloaded model failed its SHA-256 integrity check and was not started. Delete and re-download it in Settings → AI models.";
-                emit_status(app, "missing-model", port, Some(msg.to_string()));
-                sidecar_failed(app, port, token);
-                return Err("model-sha-mismatch".to_string());
+        if let Some(expected) = &resolved.main_sha256 {
+            match model_manager::verify_model(&model, expected) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let msg = "The downloaded model failed its SHA-256 integrity check and was not started. Delete and re-download it in Settings → AI models.";
+                    emit_status(app, "missing-model", port, Some(msg.to_string()));
+                    sidecar_failed(app, port, token);
+                    return Err("model-sha-mismatch".to_string());
+                }
+                Err(e) => eprintln!("whiteboard: model verification skipped ({e})"),
             }
-            Err(e) => eprintln!("whiteboard: model verification skipped ({e})"),
+        }
+        // GGUF compatibility gate (Stage 1): fork-only quants / MTP drafts
+        // are rejected with a plain reason BEFORE any launch attempt.
+        let verdict = gguf::check_compatible(&model);
+        if !verdict.compatible {
+            emit_status(app, "error", port, Some(verdict.reason.clone()));
+            sidecar_failed(app, port, token);
+            return Err(verdict.reason);
         }
     }
     // kill existing child before replacing so ports/GPU memory are freed
     if let Some(state) = app.try_state::<SharedSidecar>() {
         state.lock().map_err(|e| e.to_string())?.kill_child();
     }
-    match llm_sidecar::spawn(app.clone(), port, token.clone(), model, mmproj, settings) {
+    let eff = effective_settings(settings, resolved.entry.as_ref());
+    let opts = spawn_opts_for(resolved.entry.as_ref());
+    match llm_sidecar::spawn(app.clone(), port, token.clone(), model, mmproj, &eff, opts) {
         Ok(sc) => {
             if let Some(state) = app.try_state::<SharedSidecar>() {
                 *state.lock().map_err(|e| e.to_string())? = sc;
@@ -241,6 +347,87 @@ fn restart_sidecar(app: &AppHandle, settings: &settings::Settings) -> Result<(),
             Err(e)
         }
     }
+}
+
+/// Transactional model switch (Stage 1): verify the candidate (GGUF compat
+/// + SHA when known), spawn it on a fresh port, wait until healthy — only
+///   then commit `active_model` and swap it in. Any failure leaves the
+///   previous model, settings, and running sidecar untouched.
+fn switch_model_transactional(app: &AppHandle, id: &str) -> Result<settings::Settings, String> {
+    let dir = resolve_data_dir(app)?;
+    let entry = model_store::load_or_migrate(&dir)
+        .get(id)
+        .cloned()
+        .ok_or_else(|| format!("unknown model id: {id}"))?;
+    let main_file = entry.main_file().cloned().ok_or("model entry has no files")?;
+    let model = model_store::file_abs(&dir, &main_file);
+    if !model.is_file() {
+        return Err("model-not-downloaded: download this model first, then switch to it.".to_string());
+    }
+    if let Some(expected) = &main_file.sha256
+        && !model_manager::verify_model(&model, expected).unwrap_or(false)
+    {
+        return Err("The downloaded model failed its SHA-256 integrity check, so it was not started. Delete and re-download it.".to_string());
+    }
+    let verdict = gguf::check_compatible(&model);
+    if !verdict.compatible {
+        return Err(verdict.reason);
+    }
+
+    let global = settings::load(&dir);
+    let eff = effective_settings(&global, Some(&entry));
+    let opts = spawn_opts_for(Some(&entry));
+    let mmproj = match &entry.settings.mmproj_path {
+        Some(p) if !p.trim().is_empty() => {
+            let pp = std::path::PathBuf::from(p);
+            let abs = if pp.is_absolute() { pp } else { dir.join("models").join(pp) };
+            abs.is_file().then_some(abs)
+        }
+        _ => entry.mmproj_file().and_then(|f| {
+            let abs = model_store::file_abs(&dir, f);
+            (f.size == 0 || std::fs::metadata(&abs).map(|m| m.len() == f.size).unwrap_or(false))
+                .then_some(abs)
+        }),
+    };
+
+    let port = free_port();
+    let token = random_token();
+    let candidate = llm_sidecar::spawn(app.clone(), port, token.clone(), model, mmproj, &eff, opts)
+        .map_err(|e| format!("New model failed to start ({e}). Your previous model is still active."))?;
+    if let Err(e) = llm_sidecar::wait_until_healthy(port, &candidate.child, 180) {
+        candidate.kill_child();
+        return Err(format!("New model failed to become ready ({e}). Your previous model is still active."));
+    }
+
+    // Commit: persist active_model (global fields unchanged), then swap.
+    let mut persisted = global.clone();
+    persisted.active_model = id.to_string();
+    settings::save(&dir, &persisted)?;
+    if let Ok(default_dir) = app_data(app)
+        && default_dir != dir
+    {
+        let _ = settings::save(&default_dir, &persisted);
+    }
+    // Capture the candidate pid before the swap (the old Sidecar's Drop
+    // removes the shared pidfile; rewrite it for the candidate after).
+    let pid_path = candidate.pid_path.clone();
+    let pid = candidate.child.lock().ok().and_then(|g| g.as_ref().map(|c| c.id()));
+    if let Some(state) = app.try_state::<SharedSidecar>() {
+        *state.lock().map_err(|e| e.to_string())? = candidate;
+    } else {
+        app.manage(Arc::new(Mutex::new(candidate)) as SharedSidecar);
+    }
+    if let (Some(p), Some(pid)) = (pid_path, pid) {
+        let _ = std::fs::write(&p, pid.to_string());
+    }
+
+    // Record last-used on the registry entry.
+    let mut reg = model_store::load_or_migrate(&dir);
+    if let Some(e) = reg.get_mut(id) {
+        e.last_used = Some(model_store::now_iso());
+    }
+    let _ = model_store::save(&dir, &reg);
+    Ok(persisted)
 }
 
 #[tauri::command]
@@ -422,11 +609,12 @@ fn restart_llm(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn llm_info(app: AppHandle, state: tauri::State<'_, SharedSidecar>) -> Result<(u16, String, String, bool), String> {
     let sc = state.lock().map_err(|e| e.to_string())?;
-    // Active-model capability comes from settings (valid even when the
-    // sidecar is down): id + whether image input is supported.
-    let settings = settings::load(&resolve_data_dir(&app)?);
-    let spec = active_spec(&settings);
-    Ok((sc.port, sc.token.clone(), spec.id.to_string(), spec.vision))
+    // Active-model capability comes from the registry resolution (valid even
+    // when the sidecar is down): id + whether image input is supported.
+    let dir = resolve_data_dir(&app)?;
+    let settings = settings::load(&dir);
+    let resolved = resolve_model(&dir, &settings);
+    Ok((sc.port, sc.token.clone(), resolved.id, resolved.vision))
 }
 
 #[tauri::command]
@@ -444,17 +632,20 @@ struct SaveSettingsResult {
 
 #[tauri::command]
 fn save_settings(app: AppHandle, settings: settings::Settings) -> Result<SaveSettingsResult, String> {
-    let mut settings = settings.clamped();
+    let dir = resolve_data_dir(&app)?;
+    let reg = model_store::load_or_migrate(&dir);
+    let mut settings = settings.clamp_with(|id| {
+        model_manager::spec(id).is_some() || reg.get(id).is_some()
+    });
     // Ordinary saves must not silently clear encryption (#18): carry over
     // stored enc fields when the client did not send them.
     if settings.enc_verifier.is_none() {
-        let stored = settings::load(&resolve_data_dir(&app)?);
+        let stored = settings::load(&dir);
         if stored.enc_verifier.is_some() {
             settings.enc_salt = stored.enc_salt;
             settings.enc_verifier = stored.enc_verifier;
         }
     }
-    let dir = resolve_data_dir(&app)?;
     settings::save(&dir, &settings)?;
     // Mirror into the default dir so resolve_data_dir finds a new
     // data_dir pointer on the next launch (#27).
@@ -503,13 +694,13 @@ async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
                 }
             }).unwrap_or(false);
             if should {
-                let _ = app2.emit("model:download-progress", DownloadProgress { id: pid.clone(), downloaded, total });
+                let _ = app2.emit("model:download-progress", DownloadProgress::plain(pid.clone(), downloaded, total));
             }
         })
     })
     .await
     .map_err(|e| e.to_string())??;
-    let _ = app.emit("model:download-progress", DownloadProgress { id: id.clone(), downloaded: 1, total: 1 });
+    let _ = app.emit("model:download-progress", DownloadProgress::plain(id.clone(), 1, 1));
     // Start/refresh the sidecar when the downloaded model is the active one.
     let s = settings::load(&resolve_data_dir(&app)?);
     if s.active_model == id
@@ -529,50 +720,586 @@ struct ModelListItem {
     active: bool,
     size_bytes: u64,
     part_bytes: u64,
+    // Stage 1 registry extensions (old fields above stay for compatibility).
+    source_type: String,
+    source_repo: Option<String>,
+    license: Option<String>,
+    ctx: Option<u64>,
+    quant: Option<String>,
+    reasoning: bool,
+    disk_bytes: u64,
+    /// Absolute path of the main model file (for reveal-in-folder).
+    path: String,
+    last_used: Option<String>,
+    last_test: Option<model_store::TestResult>,
+    compat: Option<bool>,
+    compat_reason: Option<String>,
+    settings: model_store::ModelSettings,
+    files: Vec<RegListFile>,
+}
+
+#[derive(Serialize)]
+struct RegListFile {
+    name: String,
+    role: String,
+    size: u64,
 }
 
 #[tauri::command]
 fn list_models(app: AppHandle) -> Result<Vec<ModelListItem>, String> {
     let dir = resolve_data_dir(&app)?;
     let settings = settings::load(&dir);
-    Ok(model_manager::MODELS
+    let reg = model_store::load_or_migrate(&dir);
+    Ok(reg
+        .models
         .iter()
-        .map(|m| ModelListItem {
-            id: m.id.to_string(),
-            name: m.name.to_string(),
-            description: m.description.to_string(),
-            vision: m.vision,
-            downloaded: model_manager::spec_downloaded(&dir, m),
-            active: settings.active_model == m.id,
-            size_bytes: m.total_bytes(),
-            part_bytes: m.files.iter().map(|f| model_manager::part_len_for(&dir, f)).sum(),
+        .map(|e| {
+            let downloaded = model_store::entry_downloaded(&dir, e);
+            let part_bytes: u64 = e.files.iter().map(|f| model_manager::part_len_in(&dir, &f.path)).sum();
+            let main_path = e
+                .main_file()
+                .map(|f| model_store::file_abs(&dir, f))
+                .unwrap_or_else(|| dir.join("models"));
+            let (quant, compat, compat_reason) = if main_path.is_file() {
+                match gguf::parse_gguf(&main_path) {
+                    Ok(info) => {
+                        let verdict = gguf::check_compatible(&main_path);
+                        (Some(info.quant_label), Some(verdict.compatible), Some(verdict.reason))
+                    }
+                    Err(err) => (None, Some(false), Some(err)),
+                }
+            } else {
+                (None, None, None)
+            };
+            ModelListItem {
+                id: e.id.clone(),
+                name: e.name.clone(),
+                description: e.description.clone(),
+                vision: e.capabilities.vision,
+                downloaded,
+                active: settings.active_model == e.id,
+                size_bytes: e.total_bytes(),
+                part_bytes,
+                source_type: e.source.kind.clone(),
+                source_repo: e.source.repo.clone(),
+                license: e.license.clone(),
+                ctx: e.ctx,
+                quant,
+                reasoning: e.capabilities.reasoning,
+                disk_bytes: model_store::entry_disk_bytes(&dir, e),
+                path: main_path.display().to_string(),
+                last_used: e.last_used.clone(),
+                last_test: e.last_test.clone(),
+                compat,
+                compat_reason,
+                settings: e.settings.clone(),
+                files: e
+                    .files
+                    .iter()
+                    .map(|f| RegListFile { name: f.path.clone(), role: f.role.clone(), size: f.size })
+                    .collect(),
+            }
         })
         .collect())
 }
 
 #[tauri::command]
 fn delete_model(app: AppHandle, id: String) -> Result<(), String> {
-    let spec = model_manager::spec(&id).ok_or_else(|| format!("unknown model id: {id}"))?;
     let dir = resolve_data_dir(&app)?;
-    model_manager::delete_spec_files(&dir, spec)
+    let settings = settings::load(&dir);
+    if settings.active_model == id {
+        return Err("This is the active model — switch to another model first, then delete it.".to_string());
+    }
+    let mut reg = model_store::load_or_migrate(&dir);
+    let Some(entry) = reg.get(&id).cloned() else {
+        return Err(format!("unknown model id: {id}"));
+    };
+    for f in &entry.files {
+        let _ = std::fs::remove_file(model_store::file_abs(&dir, f));
+        let _ = std::fs::remove_file(model_manager::part_path_in(&dir, &f.path));
+    }
+    if !entry.is_catalog() {
+        reg.models.retain(|m| m.id != id);
+        model_store::save(&dir, &reg)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
-fn set_active_model(app: AppHandle, id: String) -> Result<SaveSettingsResult, String> {
-    if model_manager::spec(&id).is_none() {
-        return Err(format!("unknown model id: {id}"));
-    }
+async fn set_active_model(app: AppHandle, id: String) -> Result<SaveSettingsResult, String> {
+    let app2 = app.clone();
+    let persisted = tauri::async_runtime::spawn_blocking(move || switch_model_transactional(&app2, &id))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(SaveSettingsResult { settings: persisted, restart_error: None })
+}
+
+#[tauri::command]
+fn rename_model(app: AppHandle, id: String, name: String) -> Result<(), String> {
     let dir = resolve_data_dir(&app)?;
-    let mut settings = settings::load(&dir);
-    settings.active_model = id;
-    settings::save(&dir, &settings)?;
-    if let Ok(default_dir) = app_data(&app)
-        && default_dir != dir
-    {
-        let _ = settings::save(&default_dir, &settings);
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("name cannot be empty".into());
     }
-    let restart_error = restart_sidecar(&app, &settings).err();
-    Ok(SaveSettingsResult { settings, restart_error })
+    let mut reg = model_store::load_or_migrate(&dir);
+    let entry = reg.get_mut(&id).ok_or_else(|| format!("unknown model id: {id}"))?;
+    entry.name = name;
+    model_store::save(&dir, &reg)
+}
+
+#[tauri::command]
+fn update_model_settings(app: AppHandle, id: String, new_settings: model_store::ModelSettings) -> Result<(), String> {
+    let dir = resolve_data_dir(&app)?;
+    let mut reg = model_store::load_or_migrate(&dir);
+    {
+        let entry = reg.get_mut(&id).ok_or_else(|| format!("unknown model id: {id}"))?;
+        entry.settings = new_settings;
+    }
+    model_store::save(&dir, &reg)?;
+    // Applied on next load; reload now when this is the active model.
+    let s = settings::load(&dir);
+    if s.active_model == id {
+        restart_sidecar(&app, &s)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_hardware() -> hardware::HardwareSnapshot {
+    hardware::snapshot()
+}
+
+/// Measured ngl/ctx/threads recommendation for one registered model.
+#[tauri::command]
+fn recommended_defaults(app: AppHandle, id: String) -> Result<hardware::RecommendedDefaults, String> {
+    let dir = resolve_data_dir(&app)?;
+    let reg = model_store::load_or_migrate(&dir);
+    let entry = reg.get(&id).ok_or_else(|| format!("unknown model id: {id}"))?;
+    let model_bytes = entry.main_file().map(|f| f.size).unwrap_or(0);
+    let mmproj_bytes = entry.mmproj_file().map(|f| f.size).unwrap_or(0);
+    Ok(hardware::recommend_defaults(model_bytes, mmproj_bytes, &hardware::snapshot()))
+}
+
+#[tauri::command]
+fn cancel_download() {
+    model_manager::cancel_download();
+}
+
+#[tauri::command]
+fn set_hf_token(token: String) -> Result<(), String> {
+    hf::set_hf_token(&token)
+}
+
+#[tauri::command]
+fn has_hf_token() -> bool {
+    hf::has_hf_token()
+}
+
+#[tauri::command]
+fn clear_hf_token() -> Result<(), String> {
+    hf::clear_hf_token()
+}
+
+#[tauri::command]
+async fn hf_search(query: String) -> Result<Vec<hf::HfSearchHit>, String> {
+    tauri::async_runtime::spawn_blocking(move || hf::search(&query))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn hf_repo_files(repo: String) -> Result<hf::HfRepo, String> {
+    tauri::async_runtime::spawn_blocking(move || hf::repo_files(&repo))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[derive(serde::Deserialize)]
+struct HfPackFile {
+    name: String,
+    size: u64,
+    sha256: Option<String>,
+}
+
+/// Download a user-chosen HF pack (one model file + optional mmproj),
+/// register it, and verify GGUF compatibility. Progress reuses the
+/// `model:download-progress` event (with speed/ETA); cancellable.
+#[tauri::command]
+async fn hf_download_pack(
+    app: AppHandle,
+    repo: String,
+    name: String,
+    license: Option<String>,
+    files: Vec<HfPackFile>,
+) -> Result<String, String> {
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || download_hf_pack_blocking(&app2, repo, name, license, files))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn download_hf_pack_blocking(
+    app: &AppHandle,
+    repo: String,
+    name: String,
+    license: Option<String>,
+    files: Vec<HfPackFile>,
+) -> Result<String, String> {
+    if files.is_empty() {
+        return Err("no files chosen".into());
+    }
+    let dir = resolve_data_dir(app)?;
+    let models_dir = model_manager::models_dir(&dir);
+    std::fs::create_dir_all(&models_dir).map_err(|e| e.to_string())?;
+    let needed: u64 = files.iter().map(|f| f.size).sum::<u64>().saturating_add(500_000_000);
+    model_manager::check_free_space_for(&models_dir, needed)?;
+
+    let mut reg = model_store::load_or_migrate(&dir);
+    let stem = repo.rsplit('/').next().unwrap_or("model").to_string();
+    let id = model_store::unique_id(&reg, &format!("{}-{}", stem, name));
+    let reg_files: Vec<model_store::RegFile> = files
+        .iter()
+        .map(|f| model_store::RegFile {
+            path: f.name.clone(),
+            role: if f.name.to_lowercase().contains("mmproj") { "mmproj".into() } else { "model".into() },
+            size: f.size,
+            sha256: f.sha256.clone(),
+            url: Some(hf::resolve_url(&repo, &f.name)),
+        })
+        .collect();
+    let has_mmproj = reg_files.iter().any(|f| f.role == "mmproj");
+    let entry = model_store::ModelEntry {
+        id: id.clone(),
+        name: if name.trim().is_empty() { repo.clone() } else { name.clone() },
+        description: format!("Downloaded from Hugging Face ({repo})."),
+        source: model_store::RegSource { kind: "hf".into(), repo: Some(repo.clone()), url: None },
+        files: reg_files,
+        license,
+        ctx: None,
+        capabilities: model_store::Capabilities { vision: has_mmproj, reasoning: false, tool_calling: false },
+        settings: model_store::ModelSettings::default(),
+        last_used: None,
+        last_test: None,
+    };
+    reg.models.push(entry);
+    model_store::save(&dir, &reg)?;
+
+    model_manager::reset_cancel();
+    let token = hf::get_hf_token();
+    let total_all: u64 = files.iter().map(|f| f.size).sum();
+    let last_emit = Arc::new(Mutex::new(std::time::Instant::now()));
+    let last_bytes = Arc::new(Mutex::new(0u64));
+    let pid = id.clone();
+    let app3 = app.clone();
+    let mut base: u64 = 0;
+    let mut computed_shas: Vec<(String, String)> = Vec::new();
+    for f in &files {
+        let job = model_manager::DownloadJobFile {
+            url: hf::resolve_url(&repo, &f.name),
+            file: f.name.clone(),
+            bytes: f.size,
+            sha256: f.sha256.clone(),
+        };
+        let base0 = base;
+        let le = last_emit.clone();
+        let lb = last_bytes.clone();
+        let pid2 = pid.clone();
+        let app4 = app3.clone();
+        let result = model_manager::download_one(&dir, &job, token.as_deref(), &model_manager::DOWNLOAD_CANCEL, base0, total_all, &|downloaded, total| {
+            let (should, speed) = {
+                let mut t = le.lock().unwrap();
+                let mut b = lb.lock().unwrap();
+                let dt = t.elapsed().as_secs_f64();
+                let db = downloaded.saturating_sub(*b) as f64;
+                let sp = if dt > 0.05 { Some(db / dt) } else { None };
+                if t.elapsed() >= std::time::Duration::from_millis(200) {
+                    *t = std::time::Instant::now();
+                    *b = downloaded;
+                    (true, sp)
+                } else {
+                    (false, sp)
+                }
+            };
+            if should {
+                let eta = speed.and_then(|sp| if sp > 0.0 { Some((total.saturating_sub(downloaded) as f64) / sp) } else { None });
+                let _ = app4.emit("model:download-progress", DownloadProgress {
+                    id: pid2.clone(),
+                    downloaded,
+                    total,
+                    speed_bps: speed,
+                    eta_secs: eta,
+                });
+            }
+        });
+        match result {
+            Ok(sha) => {
+                if f.sha256.is_none() {
+                    computed_shas.push((f.name.clone(), sha));
+                }
+            }
+            Err(e) => {
+                // Persist any computed SHAs, keep the entry (resumable).
+                if !computed_shas.is_empty() {
+                    let mut reg = model_store::load_or_migrate(&dir);
+                    if let Some(entry) = reg.get_mut(&id) {
+                        for (fname, sha) in &computed_shas {
+                            if let Some(rf) = entry.files.iter_mut().find(|rf| &rf.path == fname) {
+                                rf.sha256 = Some(sha.clone());
+                            }
+                        }
+                    }
+                    let _ = model_store::save(&dir, &reg);
+                }
+                let _ = app.emit("model:download-progress", DownloadProgress::plain(id.clone(), 1, 1));
+                if e == "cancelled" {
+                    return Err("Download cancelled. The partial file is kept — download again to resume.".to_string());
+                }
+                return Err(e);
+            }
+        }
+        base += f.size;
+    }
+    // Record computed SHAs + compat verdict.
+    {
+        let mut reg = model_store::load_or_migrate(&dir);
+        if let Some(entry) = reg.get_mut(&id) {
+            for (fname, sha) in &computed_shas {
+                if let Some(rf) = entry.files.iter_mut().find(|rf| &rf.path == fname) {
+                    rf.sha256 = Some(sha.clone());
+                }
+            }
+            if let Some(mf) = entry.main_file().cloned() {
+                let main_path = model_store::file_abs(&dir, &mf);
+                let verdict = gguf::check_compatible(&main_path);
+                if !verdict.compatible {
+                    entry.last_test = Some(model_store::TestResult {
+                        status: "incompatible".into(),
+                        detail: verdict.reason.clone(),
+                        at: model_store::now_iso(),
+                    });
+                    let _ = model_store::save(&dir, &reg);
+                    return Err(verdict.reason);
+                }
+                if let Ok(info) = gguf::parse_gguf(&main_path) {
+                    entry.ctx = info.context_length;
+                }
+            }
+        }
+        model_store::save(&dir, &reg)?;
+    }
+    let _ = app.emit("model:download-progress", DownloadProgress::plain(id.clone(), 1, 1));
+    Ok(id)
+}
+
+/// Copy a user-picked local GGUF (+ optional mmproj) into `models/` and
+/// register it. Compatibility is checked BEFORE copying.
+#[tauri::command]
+async fn import_local_model(app: AppHandle, model_path: String, mmproj_path: Option<String>) -> Result<String, String> {
+    let dir = resolve_data_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || import_local_blocking(model_path, mmproj_path, dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn import_local_blocking(
+    model_path: String,
+    mmproj_path: Option<String>,
+    dir: std::path::PathBuf,
+) -> Result<String, String> {
+    let src = std::path::PathBuf::from(&model_path);
+    if !src.is_file() {
+        return Err("model file not found".into());
+    }
+    let verdict = gguf::check_compatible(&src);
+    if !verdict.compatible {
+        return Err(verdict.reason);
+    }
+    let info = gguf::parse_gguf(&src).ok();
+    let models_dir = model_manager::models_dir(&dir);
+    std::fs::create_dir_all(&models_dir).map_err(|e| e.to_string())?;
+
+    let copy_into = |srcp: &std::path::Path| -> Result<String, String> {
+        let stem = srcp.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
+        let mut dest_name = format!("{}.gguf", model_store::slugify(&stem));
+        // Hash-named safety: never clobber a different file at the same name.
+        let mut n = 2;
+        loop {
+            let dest = models_dir.join(&dest_name);
+            if !dest.exists() {
+                break;
+            }
+            let same = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0)
+                == std::fs::metadata(srcp).map(|m| m.len()).unwrap_or(0)
+                && model_manager::file_sha256(&dest).unwrap_or_default()
+                    == model_manager::file_sha256(srcp).unwrap_or_default();
+            if same {
+                return Ok(dest_name);
+            }
+            dest_name = format!("{}-{}.gguf", model_store::slugify(&stem), n);
+            n += 1;
+            if n > 100 {
+                return Err("too many files with the same name in the models folder".into());
+            }
+        }
+        std::fs::copy(srcp, models_dir.join(&dest_name)).map_err(|e| e.to_string())?;
+        Ok(dest_name)
+    };
+
+    let main_name = copy_into(&src)?;
+    let main_sha = model_manager::file_sha256(&src)?;
+    let main_size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+    let mut files = vec![model_store::RegFile {
+        path: main_name.clone(),
+        role: "model".into(),
+        size: main_size,
+        sha256: Some(main_sha),
+        url: None,
+    }];
+    let mut vision = false;
+    if let Some(mp) = &mmproj_path
+        && !mp.trim().is_empty()
+    {
+        let msrc = std::path::PathBuf::from(mp);
+        if !msrc.is_file() {
+            return Err("mmproj file not found".into());
+        }
+        let mname = copy_into(&msrc)?;
+        let msha = model_manager::file_sha256(&msrc)?;
+        let msize = std::fs::metadata(&msrc).map(|m| m.len()).unwrap_or(0);
+        files.push(model_store::RegFile { path: mname, role: "mmproj".into(), size: msize, sha256: Some(msha), url: None });
+        vision = true;
+    }
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported model").to_string();
+    let mut reg = model_store::load_or_migrate(&dir);
+    let id = model_store::unique_id(&reg, &stem);
+    reg.models.push(model_store::ModelEntry {
+        id: id.clone(),
+        name: stem,
+        description: "Imported from a local file.".into(),
+        source: model_store::RegSource { kind: "local".into(), repo: None, url: Some(model_path) },
+        files,
+        license: None,
+        ctx: info.and_then(|i| i.context_length),
+        capabilities: model_store::Capabilities { vision, reasoning: false, tool_calling: false },
+        settings: model_store::ModelSettings::default(),
+        last_used: None,
+        last_test: None,
+    });
+    model_store::save(&dir, &reg)?;
+    Ok(id)
+}
+
+const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+
+fn coherence_chat(port: u16, token: &str, body: serde_json::Value) -> Result<String, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(240))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let v: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
+    v.get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "no content in response".to_string())
+}
+
+/// Coherence self-test (Stage 1) against the ACTIVE sidecar: factual probe,
+/// strict-JSON probe, and a vision probe when the model supports images.
+/// Result is recorded on the registry entry (`last_test`).
+#[tauri::command]
+async fn run_coherence_test(app: AppHandle, state: tauri::State<'_, SharedSidecar>) -> Result<model_store::TestResult, String> {
+    let (port, token) = {
+        let sc = state.lock().map_err(|e| e.to_string())?;
+        (sc.port, sc.token.clone())
+    };
+    let dir = resolve_data_dir(&app)?;
+    let settings = settings::load(&dir);
+    let resolved = resolve_model(&dir, &settings);
+    let vision = resolved.vision;
+    let active_id = resolved.id.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let mut details: Vec<String> = Vec::new();
+        let mut status = "ok";
+        // 1) Factual.
+        let factual = coherence_chat(port, &token, serde_json::json!({
+            "model": "local",
+            "messages": [{"role": "user", "content": "What is 17 + 25? Answer with just the number."}],
+            "temperature": 0.7, "max_tokens": 1024
+        }));
+        match factual {
+            Ok(text) if text.contains("42") => details.push(format!("factual ok ({})", text.trim().chars().take(40).collect::<String>())),
+            Ok(text) => { status = "garbage output"; details.push(format!("factual probe answered {:?}, expected 42", text.trim().chars().take(80).collect::<String>())); }
+            Err(e) => { status = "error"; details.push(format!("factual probe failed: {e}")); }
+        }
+        // 2) Strict JSON.
+        if status == "ok" {
+            let schema = serde_json::json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false});
+            let js = coherence_chat(port, &token, serde_json::json!({
+                "model": "local",
+                "messages": [{"role": "user", "content": "Reply with JSON only: an object with one key \"answer\" containing the word ready."}],
+                "temperature": 0.2, "max_tokens": 1024,
+                "response_format": {"type": "json_schema", "json_schema": {"name": "probe", "schema": schema, "strict": true}}
+            }));
+            match js {
+                Ok(text) => {
+                    let ok = serde_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .and_then(|v| v.get("answer").and_then(|a| a.as_str()).map(|s| !s.trim().is_empty()))
+                        .unwrap_or(false);
+                    if ok {
+                        details.push("strict-JSON ok".into());
+                    } else {
+                        status = "garbage output";
+                        details.push(format!("strict-JSON probe not parseable: {:?}", text.trim().chars().take(80).collect::<String>()));
+                    }
+                }
+                Err(e) => { status = "error"; details.push(format!("strict-JSON probe failed: {e}")); }
+            }
+        }
+        // 3) Vision.
+        if status == "ok" && vision {
+            let img = format!("data:image/png;base64,{TINY_PNG_B64}");
+            let vis = coherence_chat(port, &token, serde_json::json!({
+                "model": "local",
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "What colour is this image? Answer in one word."},
+                    {"type": "image_url", "image_url": {"url": img}}
+                ]}],
+                "temperature": 0.4, "max_tokens": 1024
+            }));
+            match vis {
+                Ok(text) if !text.trim().is_empty() => details.push(format!("vision ok ({})", text.trim().chars().take(40).collect::<String>())),
+                Ok(_) => { status = "garbage output"; details.push("vision probe returned empty".into()); }
+                Err(e) => { status = "error"; details.push(format!("vision probe failed: {e}")); }
+            }
+        }
+        model_store::TestResult {
+            status: status.to_string(),
+            detail: details.join("; "),
+            at: model_store::now_iso(),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    // Record on the entry.
+    let mut reg = model_store::load_or_migrate(&dir);
+    if let Some(entry) = reg.get_mut(&active_id) {
+        entry.last_test = Some(result.clone());
+    }
+    let _ = model_store::save(&dir, &reg);
+    Ok(result)
 }
 
 #[tauri::command]
@@ -580,7 +1307,8 @@ fn model_exists(app: AppHandle) -> bool {
     match resolve_data_dir(&app) {
         Ok(dir) => {
             let s = settings::load(&dir);
-            model_manager::spec_downloaded(&dir, active_spec(&s))
+            let resolved = resolve_model(&dir, &s);
+            resolved.entry.as_ref().map(|e| model_store::entry_downloaded(&dir, e)).unwrap_or(false)
         }
         Err(_) => false,
     }
@@ -602,18 +1330,31 @@ struct ModelInfo {
 fn model_info(app: AppHandle) -> Result<ModelInfo, String> {
     let dir = resolve_data_dir(&app)?;
     let s = settings::load(&dir);
-    let spec = active_spec(&s);
-    let path = model_manager::file_path(&dir, spec.main_file());
-    let exists = model_manager::spec_downloaded(&dir, spec);
-    let verified = exists && model_manager::verify_model(&path, spec.main_file().sha256).unwrap_or(false);
+    let resolved = resolve_model(&dir, &s);
+    let exists = resolved
+        .entry
+        .as_ref()
+        .map(|e| model_store::entry_downloaded(&dir, e))
+        .unwrap_or(false);
+    let verified = match (&resolved.main_sha256, exists) {
+        (Some(expected), true) => model_manager::verify_model(&resolved.main, expected).unwrap_or(false),
+        _ => exists,
+    };
+    let file = resolved
+        .entry
+        .as_ref()
+        .and_then(|e| e.main_file())
+        .map(|f| f.path.clone())
+        .unwrap_or_else(|| resolved.main.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let part_bytes = model_manager::part_len_in(&dir, &file);
     Ok(ModelInfo {
         exists,
         verified,
-        file: spec.main_file().file.to_string(),
-        path: path.display().to_string(),
-        part_bytes: model_manager::part_len_for(&dir, spec.main_file()),
-        id: spec.id.to_string(),
-        vision: spec.vision,
+        file,
+        path: resolved.main.display().to_string(),
+        part_bytes,
+        id: resolved.id.clone(),
+        vision: resolved.vision,
     })
 }
 
@@ -656,7 +1397,10 @@ pub fn run() {
             create_snapshot, list_history, get_history, restore_history, history_stats, prune_history,
             get_canvas, save_canvas, get_note, save_note, search,
             db_locked, unlock_database, set_encryption, disable_encryption, restart_llm,
-            llm_info, download_model, model_exists, model_info, list_models, delete_model, set_active_model, get_settings, save_settings, set_theme
+            llm_info, download_model, model_exists, model_info, list_models, delete_model, set_active_model, get_settings, save_settings, set_theme,
+            rename_model, update_model_settings, get_hardware, recommended_defaults, cancel_download,
+            set_hf_token, has_hf_token, clear_hf_token, hf_search, hf_repo_files, hf_download_pack,
+            import_local_model, run_coherence_test
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application");

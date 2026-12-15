@@ -182,6 +182,52 @@ struct RespawnCtx {
     ngl: i32,
     threads: i32,
     ctx: i32,
+    opts: SpawnOpts,
+}
+
+/// Per-model spawn options (Stage 1): flash-attention, server-default
+/// sampling params, and thinking controls. All optional — unset means the
+/// engine default applies. Sampling set here must still be overridable
+/// per-request (llama-server per-request params win over server defaults).
+#[derive(Clone, Default)]
+pub struct SpawnOpts {
+    pub flash_attn: Option<String>,
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<i32>,
+    pub min_p: Option<f64>,
+    pub presence_penalty: Option<f64>,
+    pub thinking: Option<String>,
+    pub reasoning_budget: Option<i32>,
+}
+
+impl SpawnOpts {
+    fn apply(&self, cmd: &mut Command) {
+        if let Some(v) = &self.flash_attn {
+            cmd.args(["-fa", v]);
+        }
+        if let Some(v) = self.temperature {
+            cmd.args(["--temp", &v.to_string()]);
+        }
+        if let Some(v) = self.top_p {
+            cmd.args(["--top-p", &v.to_string()]);
+        }
+        if let Some(v) = self.top_k {
+            cmd.args(["--top-k", &v.to_string()]);
+        }
+        if let Some(v) = self.min_p {
+            cmd.args(["--min-p", &v.to_string()]);
+        }
+        if let Some(v) = self.presence_penalty {
+            cmd.args(["--presence-penalty", &v.to_string()]);
+        }
+        if let Some(v) = &self.thinking {
+            cmd.args(["--reasoning", v]);
+        }
+        if let Some(v) = self.reasoning_budget {
+            cmd.args(["--reasoning-budget", &v.to_string()]);
+        }
+    }
 }
 
 /// Max seconds to wait for /health per start attempt before falling back
@@ -216,6 +262,7 @@ fn spawn_child(
     ngl: i32,
     threads: i32,
     ctx_size: i32,
+    opts: &SpawnOpts,
 ) -> Result<Child, String> {
     let exe = find_exe(app).ok_or_else(|| {
         "llama-server binary not found. Run scripts/fetch-llama.ps1 and restart the app.".to_string()
@@ -231,6 +278,7 @@ fn spawn_child(
     if threads > 0 {
         cmd.args(["--threads", &threads.to_string()]);
     }
+    opts.apply(&mut cmd);
     if !exe_dir.as_os_str().is_empty() {
         // llama.cpp scans the CURRENT directory for ggml backend DLLs, so
         // run from whichever dir actually contains them: beside the exe
@@ -311,7 +359,7 @@ fn respawn(
     eff_ngl: i32,
 ) -> Result<(), String> {
     clear_child(child);
-    let new_child = spawn_child(app, port, token, &ctx.model, ctx.mmproj.as_deref(), eff_ngl, ctx.threads, ctx.ctx)?;
+    let new_child = spawn_child(app, port, token, &ctx.model, ctx.mmproj.as_deref(), eff_ngl, ctx.threads, ctx.ctx, &ctx.opts)?;
     let _ = write_pidfile(app, &new_child);
     if let Ok(mut guard) = child.lock() {
         *guard = Some(new_child);
@@ -331,7 +379,7 @@ fn sleep_unless_gone(child: &Arc<Mutex<Option<Child>>>, secs: u64) -> bool {
     !matches!(child_state(child), ChildState::Gone)
 }
 
-pub fn spawn(app: AppHandle, port: u16, token: String, model: std::path::PathBuf, mmproj: Option<std::path::PathBuf>, settings: &Settings) -> Result<Sidecar, String> {
+pub fn spawn(app: AppHandle, port: u16, token: String, model: std::path::PathBuf, mmproj: Option<std::path::PathBuf>, settings: &Settings, opts: SpawnOpts) -> Result<Sidecar, String> {
     if !model.is_file() {
         return Err(format!("model-not-downloaded:{}", model.display()));
     }
@@ -341,8 +389,9 @@ pub fn spawn(app: AppHandle, port: u16, token: String, model: std::path::PathBuf
         ngl: settings.ngl,
         threads: settings.threads,
         ctx: settings.ctx,
+        opts: opts.clone(),
     };
-    let child = spawn_child(&app, port, &token, &model, mmproj.as_deref(), settings.ngl, settings.threads, settings.ctx)?;
+    let child = spawn_child(&app, port, &token, &model, mmproj.as_deref(), settings.ngl, settings.threads, settings.ctx, &opts)?;
     let pid_path = write_pidfile(&app, &child);
     let sc = Sidecar { child: Arc::new(Mutex::new(Some(child))), port, token: token.clone(), pid_path };
     let app2 = app.clone();
@@ -350,6 +399,37 @@ pub fn spawn(app: AppHandle, port: u16, token: String, model: std::path::PathBuf
     std::thread::spawn(move || watchdog(app2, child_ref, port, token, ctx));
     let _ = app.emit("llm:status", LlmStatus { state: "loading".into(), port, tokens_per_sec: None, message: None });
     Ok(sc)
+}
+
+/// Block until the sidecar on `port` answers /health (transactional
+/// switch: the candidate must prove itself before anything is committed).
+/// Err when the child exits, disappears, or the deadline passes.
+pub fn wait_until_healthy(port: u16, child: &Arc<Mutex<Option<Child>>>, timeout_secs: u64) -> Result<(), String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap_or_else(|_| reqwest::blocking::Client::new());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        match child_state(child) {
+            ChildState::Gone => return Err("sidecar stopped during load".into()),
+            ChildState::Exited(code) => return Err(exit_reason(code)),
+            ChildState::Alive => {}
+        }
+        let healthy = client
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .map(|r| r.status().is_success())
+            .unwrap_or(false);
+        if healthy {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("did not become healthy within {timeout_secs}s"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }
 
 /// Parse `llamacpp:predicted_tokens_seconds` gauge from /metrics output.

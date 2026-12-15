@@ -179,6 +179,11 @@ export default function App() {
   const [askOpen, setAskOpen] = useState(false);
   const [pendingTemplate, setPendingTemplate] = useState<{ boardId: number; template: TemplateId } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  useEffect(() => {
+    const h = () => setSettingsOpen(true);
+    window.addEventListener("wb:open-settings", h);
+    return () => window.removeEventListener("wb:open-settings", h);
+  }, []);
   const [error, setError] = useState("");
   const [skillsOpen, setSkillsOpen] = useState(false);
   const [activeSkillId, setActiveSkillId] = useState<string | null>(null);
