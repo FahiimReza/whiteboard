@@ -2,7 +2,8 @@
 
 Tauri v2 desktop app: Excalidraw whiteboards with per-board markdown notes,
 SQLite persistence (boards / canvas snapshots / notes / FTS5 search), and a
-fully local AI sidecar (llama.cpp running Qwen3-4B-Instruct-2507 Q4_K_M)
+fully local AI sidecar (llama.cpp running a GGUF model chosen from the built-in
+catalog in Settings — PrismML Ternary Bonsai 2 vision models or Qwen3-4B)
 exposed via Ctrl-K AI actions. Everything runs offline after the one-time
 model download; no cloud calls, no telemetry.
 

@@ -11,6 +11,8 @@ export default function ModelDownload() {
   const [progress, setProgress] = useState<Progress>({ downloaded: 0, total: 0 });
   const [error, setError] = useState("");
   const [partBytes, setPartBytes] = useState(0);
+  const [modelId, setModelId] = useState("qwen3-4b");
+  const [modelFile, setModelFile] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -20,6 +22,8 @@ export default function ModelDownload() {
         .then((info) => {
           if (cancelled) return;
           setPartBytes(info.part_bytes);
+          setModelId(info.id || "qwen3-4b");
+          setModelFile(info.file || "");
           if (info.exists && info.verified) setState("done");
           else if (info.exists) setState((s) => (s === "downloading" ? s : "corrupt"));
           else setState((s) => (s === "downloading" || s === "error" ? s : "missing"));
@@ -55,7 +59,7 @@ export default function ModelDownload() {
     setError("");
     setProgress({ downloaded: partBytes, total: 0 });
     try {
-      await api.downloadModel();
+      await api.downloadModel(modelId);
       setState("done");
     } catch (e) {
       setState("error");
@@ -76,11 +80,11 @@ export default function ModelDownload() {
     <div className="border rounded p-2 space-y-2 text-sm">
       <div className="font-bold">Local AI model</div>
       {state === "missing" && partBytes === 0 && (
-        <p className="text-xs text-gray-600">Qwen3-4B (Q4_K_M, ~2.5 GB) is not downloaded yet. AI actions need it.</p>
+        <p className="text-xs text-gray-600">The active AI model ({modelFile || modelId}) is not downloaded yet. AI actions need it. Other models: Settings → Local AI models.</p>
       )}
       {state === "corrupt" && (
         <p className="text-xs text-red-600">
-          The downloaded model failed its SHA-256 integrity check, so it won't be started. Re-download replaces it with a clean copy (~2.5 GB).
+          The downloaded model failed its SHA-256 integrity check, so it won't be started. Re-download replaces it with a clean copy.
         </p>
       )}
       {state === "missing" && partBytes > 0 && (

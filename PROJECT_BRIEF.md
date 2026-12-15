@@ -29,7 +29,7 @@ one model. Multi-user, sync, and collaboration are **not** present in any form.
 
 | Principle | How it shows up in code |
 |---|---|
-| Offline-first | After the one-time ~2.5 GB model download, all AI calls go to `127.0.0.1`; Ask falls back to extractive snippets if the LLM is down. The only other network code is the model download itself (`model_manager.rs`). |
+| Offline-first | After the one-time model download (catalog entry of the user's choice; e.g. Qwen3-4B ≈2.5 GB or Bonsai 2 27B ≈8.3 GB), all AI calls go to `127.0.0.1`; Ask falls back to extractive snippets if the LLM is down. The only other network code is the model download itself (`model_manager.rs`). |
 | AI proposes, human applies | Every AI action first computes a `ProposedChange` **without applying it**; a preview modal shows counts/before-after; Accept applies atomically as one undoable step (§3.4, §7). |
 | Local data ownership | Everything lives in one app-data folder: SQLite DB, settings, model, logs, pidfile (§5.2). Export/backup (JSON/ZIP/MD) is the portability story. |
 | Privacy options | Optional whole-DB encryption (custom PBKDF2 scheme, §3.3) with the decrypted DB held only in memory; per-launch random API token for the sidecar; CSP locked down (§3.3). |
@@ -108,9 +108,9 @@ Tauri template placeholder. This needs a decision before any redistribution (§1
 | Version (verified by running `--version` 2026-12-15) | `version: 1.1.1-dev (build 13269, commit 467be7e23)`, `built with Clang 22.1.8 for Windows x86_64` |
 | How obtained | `scripts/fetch-llama.ps1` downloads from `https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/<Tag>`; default `-Tag b13269`, `-Variant vulkan` (default) / `cpu` / `cuda`. Asset names: `llama-<tag>-bin-win-vulkan-x64.zip`, `...-cpu-x64.zip`, or cuda `...-cuda-13.5-x64.zip` + `cudart-llama-bin-win-cuda-13.5-x64.zip`. |
 | Backend capability of the shipped DLL set | Vulkan (`ggml-vulkan.dll`) **and** CPU (`ggml-cpu-*.dll` ×13 micro-arch variants, `ggml-rpc.dll`, `libomp.dll`). Which backend llama-server actually uses at runtime depends on the machine + `-ngl` setting; not recorded anywhere. |
-| Model | Qwen3-4B-Instruct-2507, GGUF `Q4_K_M`, from Hugging Face repo `bartowski/Qwen_Qwen3-4B-Instruct-2507-GGUF`, file `Qwen_Qwen3-4B-Instruct-2507-Q4_K_M.gguf` |
-| Model size | 2,497,280,736 bytes (`MODEL_BYTES` in code; on-disk file matches exactly) |
-| Model SHA-256 (expected, enforced) | `2fde00ce69dd4899c70d020845e2638353015bba0fdf161b3eb965f2bca4464e` |
+| Model | **Catalog** (`model_manager.rs::MODELS`), user-downloaded from Hugging Face; `settings.active_model` picks one (default `qwen3-4b`). Entries: `qwen3-4b` (Qwen3-4B-Instruct-2507 `Q4_K_M` `bartowski/Qwen_Qwen3-4B-Instruct-2507-GGUF`, text-only), `bonsai-2-27b` (PrismML Ternary-Bonsai-2-27B `Q2_0` + `Q8_0` mmproj, vision), `bonsai-2-9b`, `bonsai-2-4b` (first-run onboarding default), `bonsai-2-2b`, `qwen25-vl-3b` (Qwen2.5-VL, `Q4_K_M` + `Q8_0` mmproj). Vision specs carry a second `ModelFileSpec`; spawn passes `--mmproj` + `--image-min-tokens 1024` |
+| Model size | Per catalog entry; e.g. `qwen3-4b` 2,497,280,736 bytes, `bonsai-2-27b` 7,626,008,928 (main) + 629,246,976 (mmproj) bytes |
+| Model SHA-256 (expected, enforced) | Per entry; e.g. `qwen3-4b` `2fde00ce…4464e`, Bonsai 27B main `4f99aed0…70e70e`, mmproj `6807ede6…31903` (full values in code) |
 | Model license | **Not recorded in this repo.** Check the upstream Qwen3 license before redistributing the model (the app never bundles it; users download it themselves — see §9). |
 
 `binaries/*` (except `.keep`) and `resources/*.dll` are **gitignored**: a fresh clone
@@ -483,7 +483,7 @@ the DB/settings/model; pidfile and llama log **always** stay in the default dir)
 | `whiteboard.db.enc` | data dir | Encrypted DB (`WBENC1` format, §5.3). |
 | `whiteboard.db.enc.bak` | data dir | Previous good encrypted copy (rotation); used as unlock fallback if `.enc` is missing. |
 | `settings.json` | data dir **and** mirrored to default dir | Pretty JSON; `Settings` (§6.3). |
-| `models/Qwen_Qwen3-4B-Instruct-2507-Q4_K_M.gguf` | data dir | Downloaded model (2,497,280,736 bytes). |
+| `models/<active model file>` (+ `mmproj` sibling for vision specs) | data dir | Downloaded model from the `model_manager.rs` catalog (e.g. `Qwen_Qwen3-4B-Instruct-2507-Q4_K_M.gguf` 2,497,280,736 bytes, or `Ternary-Bonsai-2-27B-Q2_0.gguf` 7,626,008,928 bytes + `Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf` 629,246,976 bytes). |
 | `models/<same>.gguf.part` | data dir | Partial download kept for Range-resume; deleted on SHA mismatch. |
 | `llama-server.pid` | **default** app-data dir | Sidecar PID (decimal text). Removed on clean kill; stale-file cleanup at startup. |
 | `llama-server.log` | **default** app-data dir | Sidecar stdout (truncate) + stderr (append). |
@@ -668,7 +668,7 @@ error strings shown in the UI; **nothing is applied unless the user Accepts the 
 
 ### 7.4 Llama-server invocation and known model weaknesses
 
-Flags (verbatim, in order): `--host 127.0.0.1 --port <port> --api-key <token> -m <model> -c <ctx> --parallel 1 --jinja --metrics -ngl <ngl>` plus `--threads <n>` only when `threads > 0`. Defaults: ctx 8192, ngl 99 (env `WHITEBOARD_NGL` override), threads auto. Watchdog: health poll 1 s (ready ≤120 s), then metrics poll 5 s parsing `llamacpp:predicted_tokens_seconds` → tok/s in the status pill; 3 consecutive metric failures → error state (no auto-restart, §6 #19).
+Flags (verbatim, in order): `--host 127.0.0.1 --port <port> --api-key <token> -m <model> -c <ctx> --parallel 1 --jinja --metrics -ngl <ngl>` plus `--threads <n>` only when `threads > 0`. Vision catalog specs insert `--mmproj <projector file> --image-min-tokens 1024` after `-m <model>` (the token floor is the projector's documented grounding minimum, keeping canvas-screenshot text legible). Defaults: ctx 8192, ngl 99 (env `WHITEBOARD_NGL` override), threads auto. Watchdog: health poll 1 s (ready ≤120 s), then metrics poll 5 s parsing `llamacpp:predicted_tokens_seconds` → tok/s in the status pill; 3 consecutive metric failures → error state (no auto-restart, §6 #19).
 
 **Weaknesses actually observed in live QA (2026-12-15, Qwen3-4B Q4_K_M):**
 
@@ -710,7 +710,12 @@ with quoted `badgeEvidence`.
   Canvas tasks (any request → validated JSON ops → deterministic flowchart/mindmap/list/
   columns skeletons with bound arrows and a grouped title frame; `runSkill` converts and
   appends them so preview-apply stays atomic; first-try success is UNVERIFIED — content is
-  model judgment — invalid-JSON retry yields FAILED-AND-REPAIRED).
+  model judgment — invalid-JSON retry yields FAILED-AND-REPAIRED). With a vision model
+  active, Canvas tasks also receives a PNG screenshot of the current canvas
+  (`SkillRunInput.imageDataUrl` via `captureCanvasDataUrl`/`exportToBlob`, injected `llmImage`
+  callback): do mode is told not to duplicate elements already visible; check mode with an
+  image only describes the canvas (UNVERIFIED, no change proposed). AskPanel can likewise
+  attach an uploaded image or a "Look at current canvas" screenshot to a question.
 - **Classify + Continue** (`classify.ts`, `continue.ts`): deterministic question
   classification (`from-your-notes|computable|general-knowledge|needs-current-information`
   + caveat/how-to-verify) gates the reply framing so notes-grounded answers don't
@@ -719,9 +724,11 @@ with quoted `badgeEvidence`.
 - **Injection safety**: note/canvas/file text is untrusted — skills treat it as data
   (quoted passages must exist verbatim; code runs only in the worker sandbox with a
   sealed global surface, no network/FS; custom skills can never declare sandbox tools).
-- **Eval**: `qa/skills_eval.json` (50 cases) + `qa/SKILLS_EVAL.md`; first run found
+- **Eval**: `qa/skills_eval.json` (60 cases; 10/skill × 6 builtins) + `qa/SKILLS_EVAL.md`; first run found
   and fixed two verifier bugs (study self-referential citation check; data verifier
-  upgrading no-change results). Live-Qwen per-skill eval is still outstanding (§12).
+  upgrading no-change results). Live-model verification: Math end-to-end with Qwen (2026-12-15)
+  and Canvas tasks end-to-end incl. Bonsai 2 27B vision screenshots (same day); live runs of
+  writing/study/code are still outstanding (§12).
 
 ---
 
@@ -731,8 +738,8 @@ with quoted `badgeEvidence`.
 
 | Suite | Count | Covers | Command |
 |---|---|---|---|
-| Frontend (vitest, `src/lib/__tests__/` + `src/lib/agent/__tests__/` + `skills/__tests__/`, node env) | **190 tests / 23 files, PASS** (re-run 2026-12-15) | Pre-Skills lib suites (aiActions, aiChange, ask, backup, backlinks, canvasElements, exportBoard, markdown, perf, schemas, shortcuts, theme) + agent suites: router, orchestrator, continue, custom-skill round-trip, math/writing/data/study/code/canvas skills, and `skillsEval` (61 tests executing `qa/skills_eval.json`: 10 cases/skill × 6 builtins with FakeLLM/FakeSandbox) | `npm test` |
-| Rust (`cargo test`) | **35 tests, PASS** (re-run 2026-12-15) | As previously inventoried (db/enc/llm_sidecar/model_manager/settings/lib) — count grew since the earlier audit; Rust code unchanged this round | `cargo test --manifest-path src-tauri\Cargo.toml` |
+| Frontend (vitest, `src/lib/__tests__/` + `src/lib/agent/__tests__/` + `skills/__tests__/`, node env) | **192 tests / 23 files, PASS** (re-run 2026-12-15) | Pre-Skills lib suites (aiActions, aiChange, ask, backup, backlinks, canvasElements, exportBoard, markdown, perf, schemas, shortcuts, theme) + agent suites: router, orchestrator, continue, custom-skill round-trip, math/writing/data/study/code/canvas skills (incl. 2 canvas-vision tests: check-mode screenshot description, do-mode prefers the image callback), and `skillsEval` (61 tests executing `qa/skills_eval.json`: 10 cases/skill × 6 builtins with FakeLLM/FakeSandbox) | `npm test` |
+| Rust (`cargo test`) | **36 tests, PASS** (re-run 2026-12-15) | As previously inventoried (db/enc/llm_sidecar/model_manager/settings/lib) — count grew since the earlier audit | `cargo test --manifest-path src-tauri\Cargo.toml` |
 | Lint | **PASS** (2026-12-15) | `eslint src && tsc --noEmit` (strict TS). Note: `npm run build` also typechecks tests — the eval test uses `@ts-expect-error` shims for `node:fs` because `@types/node` is not installed | `npm run lint` |
 | Clippy | **PASS** (2026-12-15, exit 0) | `cargo clippy -- -D warnings` clean on the current tree/toolchain (the 4 style warnings recorded at audit time no longer occur) | `cargo clippy --manifest-path src-tauri\Cargo.toml --all-targets -- -D warnings` |
 
@@ -742,9 +749,10 @@ wiring (autosave, export orchestration) has no unit tests; Rust IPC commands hav
 integration tests (DB layer is tested directly); the model-download HTTP path is tested
 only at helper level (resume verified live, §6 #28); sidecar spawn/watchdog verified
 live only; encryption commands (`set/unlock/disable_encryption`) verified live only;
-skills' live-model behavior (writing/study/code with real Qwen output) is covered only
-by FakeLLM/FakeSandbox unit tests + the 50-case eval set — the Math path was additionally
-LIVE-verified end-to-end (2026-12-15, release build via CDP). The CDP harness lives in
+skills' live-model behavior (writing/study/code with real-model output) is covered only
+by FakeLLM/FakeSandbox unit tests + the 60-case eval set — the Math path was additionally
+LIVE-verified end-to-end (2026-12-15, release build via CDP), as was Canvas tasks including
+screenshot vision under Bonsai 2 27B (check-mode description + do-mode stickies, DB-verified). The CDP harness lives in
 `qa/drivers/` + `qa/evals/` (§8.2).
 
 ### 8.2 Live QA pass
@@ -771,6 +779,8 @@ Measured 2026-12-15 on the dev machine — **i5-13600K, RTX 3060 (+ Intel UHD 77
 | App shell working set (pre-WebView children) | ~39 MB | OS process listing |
 | Generation speed | ~83–86 tok/s (pill readings during QA) | sidecar `/metrics` gauge via watchdog |
 | Model cold load | ~6 s (observed at startup) | live observation |
+| llama-server resident memory (Bonsai 2 27B Q2_0 + mmproj loaded) | ~7 GB | OS process listing (2026-12-15) |
+| Generation speed (Bonsai 2 27B) | ~31 tok/s (pill reading during LIVE canvas run) | sidecar `/metrics` gauge via watchdog |
 
 Re-measure on other hardware before quoting these anywhere else.
 
@@ -778,7 +788,7 @@ Re-measure on other hardware before quoting these anywhere else.
 
 | Severity | Item | Detail |
 |---|---|---|
-| Medium | Skills live-model eval outstanding | Writing/study/code skills are verified with FakeLLM/FakeSandbox and the 50-case eval set (`qa/SKILLS_EVAL.md`), but no live-Qwen run per builtin skill has been done; the Math path was LIVE-verified (2026-12-15). Model-written quiz/rewrite quality under the real sidecar is unmeasured. |
+| Medium | Skills live-model eval outstanding (partial) | Writing/study/code skills are verified with FakeLLM/FakeSandbox and the 60-case eval set (`qa/SKILLS_EVAL.md`), but no live-model run per builtin skill has been done for those three; the Math path and the Canvas path (incl. Bonsai 2 27B screenshot vision) were LIVE-verified (2026-12-15). Model-written quiz/rewrite quality under the real sidecar is unmeasured. |
 | Low | Voice notes blocked | §6 #26. Needs vendored whisper.cpp build + model + a fetch-script extension. |
 | Low | Encryption disable without re-auth | Deliberate/documented trade-off (§3.3), but it is a real security-relevant behavior to revisit. |
 | Low | No auto-restart of crashed sidecar | Watchdog reports `error` state; user must click ↻ in the status pill. Startup/`save_settings`/download completion do restart. |
@@ -891,7 +901,8 @@ Install (silent): `whiteboard_0.1.0_x64-setup.exe /S` → installs to
 | Browser-download exports | **Replaced** by native dialogs (multiple-download prompts, no path choice). Done — listed so nobody reintroduces `downloadBlob` paths. |
 | Auto-update | **Not configured** (no updater plugin/endpoints). Scaffolded nowhere; adding it needs signing keys + an update feed decision. |
 | Embeddings for Ask | Deferred: FTS5 + term-score fallback shipped; embeddings need a second model download + vector plumbing. Architecture makes this an `ask.ts` replacement, not a rewrite (§12.2). |
-| Skills framework (#31–39) | **Shipped 2026-12-15** (§7.5): registry/router/orchestrator, 6 builtins (incl. Canvas tasks), custom markdown skills, classification, Continue. Remaining gap: live-Qwen per-skill eval (Math and Canvas LIVE-verified end-to-end; writing/study/code verified via FakeLLM/FakeSandbox + `qa/skills_eval.json`). |
+| Skills framework (#31–39) | **Shipped 2026-12-15** (§7.5): registry/router/orchestrator, 6 builtins (incl. Canvas tasks), custom markdown skills, classification, Continue. Remaining gap: live-model per-skill eval for writing/study/code (Math LIVE-verified with Qwen; Canvas LIVE-verified end-to-end twice — Qwen text-only, then Bonsai 2 27B with screenshots). |
+| Model catalog + vision (#40) | **Shipped 2026-12-15** (§2.3): six downloadable GGUF specs (Qwen3-4B text; PrismML Ternary Bonsai 2 27B/9B/4B/2B vision; Qwen2.5-VL-3B vision), Settings download/use/delete with SHA-256 verification, `active_model` switching. This machine runs `bonsai-2-27b` (set in `settings.json` after out-of-band download + hash check; Qwen3-4B file deleted). Resolves the old "pin Qwen forever?" question (§12.3 #6) in favor of a catalog; in-app catalog download still needs one end-to-end Settings-UI run (downloader verified live earlier for Qwen). |
 
 ### 12.2 Easy vs hard from the current architecture
 
@@ -917,7 +928,7 @@ Install (silent): `whiteboard_0.1.0_x64-setup.exe /S` → installs to
 3. **Encryption:** require passphrase re-entry to disable encryption (closes the §3.3 gap), or keep the documented convenience?
 4. **Distribution:** code-signing certificate available? Want the Tauri updater wired (needs signing keys + feed hosting), or stay manual-install?
 5. **Platforms:** stay Windows-only, or is macOS/Linux support a goal (it changes packaging work significantly)?
-6. **Model policy:** pin Qwen3-4B Q4_K_M forever, or support user-supplied models / model switching (settings currently has no model-path field)?
+6. **Model policy:** RESOLVED 2026-12-15 — catalog shipped (#40): user-switchable downloadable models in Settings (§2.3, §12.1). Open follow-up: bundle/signing treatment for third-party GGUFs if redistributing.
 7. **Data folder:** keep the custom-data-dir feature (fresh DB per folder is a footgun), or simplify to always-default?
 8. **Ask quality:** invest in embeddings for Ask, or accept keyword retrieval limits?
 

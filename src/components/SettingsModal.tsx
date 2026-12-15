@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { api, type HistoryStats, type ModelInfo, type SaveSettingsResult } from "@/lib/api";
+import { listen } from "@tauri-apps/api/event";
+import { api, type HistoryStats, type ModelInfo, type ModelListItem, type SaveSettingsResult } from "@/lib/api";
 import { normalizeTheme } from "@/lib/theme";
 import { confirmAsync } from "@/lib/confirm";
 import { useFocusTrap } from "@/lib/useFocusTrap";
@@ -15,7 +16,8 @@ import type { CustomSkill } from "@/lib/agent/types";
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(n / 1e9).toFixed(2)} GB`;
 }
 
 export default function SettingsModal({
@@ -39,6 +41,10 @@ export default function SettingsModal({
   const [newPassphrase, setNewPassphrase] = useState("");
   const [encBusy, setEncBusy] = useState(false);
   const [model, setModel] = useState<ModelInfo | null>(null);
+  const [models, setModels] = useState<ModelListItem[]>([]);
+  const [activeModelId, setActiveModelId] = useState("qwen3-4b");
+  const [modelBusyId, setModelBusyId] = useState<string | null>(null);
+  const [modelProgress, setModelProgress] = useState<{ id: string; downloaded: number; total: number } | null>(null);
   const [histStats, setHistStats] = useState<HistoryStats | null>(null);
   const [pruning, setPruning] = useState(false);
   const [pruneMsg, setPruneMsg] = useState("");
@@ -77,13 +83,83 @@ export default function SettingsModal({
         setDataDir(s.data_dir ?? "");
         setEncSalt(s.enc_salt ?? null);
         setEncVerifier(s.enc_verifier ?? null);
+        setActiveModelId(s.active_model ?? "qwen3-4b");
         setNewPassphrase("");
       })
       .catch((e) => setError(String(e)));
     api.modelInfo().then(setModel).catch(() => setModel(null));
+    api.listModels().then(setModels).catch(() => setModels([]));
     setPruneMsg("");
     api.historyStats().then(setHistStats).catch(() => setHistStats(null));
   }, [open]);
+
+  // Live download progress for the AI-models list (Rust emits per file set).
+  useEffect(() => {
+    if (!open) return;
+    let unlisten: (() => void) | undefined;
+    listen<{ id: string; downloaded: number; total: number }>("model:download-progress", (e) => {
+      setModelProgress(e.payload);
+    })
+      .then((u) => {
+        unlisten = u;
+      })
+      .catch(() => undefined);
+    return () => unlisten?.();
+  }, [open]);
+
+  const refreshModels = async () => {
+    try {
+      setModels(await api.listModels());
+    } catch {
+      setModels([]);
+    }
+    api.modelInfo().then(setModel).catch(() => setModel(null));
+  };
+
+  const downloadModelById = async (m: ModelListItem) => {
+    setModelBusyId(m.id);
+    setModelProgress({ id: m.id, downloaded: m.part_bytes, total: m.size_bytes });
+    setError("");
+    try {
+      await api.downloadModel(m.id);
+      await refreshModels();
+    } catch (e) {
+      setError(String(e));
+      await refreshModels();
+    } finally {
+      setModelBusyId(null);
+      setModelProgress(null);
+    }
+  };
+
+  const useModelById = async (m: ModelListItem) => {
+    setModelBusyId(m.id);
+    setError("");
+    try {
+      const r = await api.setActiveModel(m.id);
+      setActiveModelId(m.id);
+      onSaved(r);
+      await refreshModels();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setModelBusyId(null);
+    }
+  };
+
+  const deleteModelById = async (m: ModelListItem) => {
+    if (!(await confirmAsync(`Delete the downloaded model "${m.name}" (${formatBytes(m.size_bytes)})? You can re-download it any time.`))) return;
+    setModelBusyId(m.id);
+    setError("");
+    try {
+      await api.deleteModel(m.id);
+      await refreshModels();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setModelBusyId(null);
+    }
+  };
 
   if (!open) return null;
 
@@ -123,6 +199,7 @@ export default function SettingsModal({
         data_dir: dataDir.trim() ? dataDir.trim() : null,
         enc_salt: encSalt,
         enc_verifier: encVerifier,
+        active_model: activeModelId,
       });
       onSaved(saved);
       onClose();
@@ -172,11 +249,71 @@ export default function SettingsModal({
           Saving restarts the local AI server. Changing the data folder takes effect on next launch and starts
           with an empty database there — export a backup first if you need your boards in the new folder.
         </p>
-        {model && (
-          <p className="text-xs text-gray-500 dark:text-gray-400 break-all">
-            Model: {model.file} — {model.exists ? (model.verified ? "downloaded (integrity verified)" : "downloaded — integrity check FAILED") : "not downloaded"} ({model.path})
+        <fieldset className="border rounded p-2 space-y-2 dark:border-neutral-600">
+          <legend className="text-sm font-bold px-1">Local AI models</legend>
+          <p className="text-xs text-gray-500 dark:text-gray-400">
+            Vision models can look at canvas screenshots and attached images; text models cannot. Downloading switches
+            nothing until you click Use. Switching restarts the local AI server.
           </p>
-        )}
+          {models.length === 0 && <p className="text-xs text-gray-500 dark:text-gray-400">Loading models…</p>}
+          {models.map((m) => {
+            const busy = modelBusyId === m.id;
+            const prog = modelProgress && modelProgress.id === m.id ? modelProgress : null;
+            const pct = prog && prog.total > 1 ? Math.min(100, Math.round((prog.downloaded / prog.total) * 100)) : null;
+            return (
+              <div key={m.id} className="border rounded p-2 space-y-1 dark:border-neutral-700">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-bold text-sm">{m.name}</span>
+                  <span className="text-xs border rounded px-1">{m.vision ? "👁 Vision" : "Text only"}</span>
+                  {m.active && <span className="text-xs border rounded px-1 bg-black text-white dark:bg-white dark:text-black">Active</span>}
+                  <span className="text-xs text-gray-500 dark:text-gray-400">
+                    {formatBytes(m.size_bytes)} — {m.downloaded ? "downloaded" : m.part_bytes > 0 ? `partial ${formatBytes(m.part_bytes)}` : "not downloaded"}
+                  </span>
+                </div>
+                <p className="text-xs text-gray-500 dark:text-gray-400">{m.description}</p>
+                {busy && prog && pct !== null && (
+                  <p className="text-xs">
+                    {pct >= 100 ? "Verifying…" : `Downloading… ${pct}% (${formatBytes(prog.downloaded)} / ${formatBytes(prog.total)})`}
+                  </p>
+                )}
+                <div className="flex gap-1">
+                  {!m.downloaded && (
+                    <button
+                      className="border rounded px-2 py-1 text-sm disabled:opacity-50"
+                      disabled={busy}
+                      onClick={() => void downloadModelById(m)}
+                    >
+                      {busy ? "Working…" : m.part_bytes > 0 ? "Resume download" : "Download"}
+                    </button>
+                  )}
+                  {m.downloaded && !m.active && (
+                    <button
+                      className="border rounded px-2 py-1 text-sm disabled:opacity-50"
+                      disabled={busy}
+                      onClick={() => void useModelById(m)}
+                    >
+                      {busy ? "Working…" : "Use this model"}
+                    </button>
+                  )}
+                  {m.downloaded && (
+                    <button
+                      className="border rounded px-2 py-1 text-sm disabled:opacity-50"
+                      disabled={busy}
+                      onClick={() => void deleteModelById(m)}
+                    >
+                      Delete
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+          {model && (
+            <p className="text-xs text-gray-500 dark:text-gray-400 break-all">
+              Active file: {model.file} — {model.exists ? (model.verified ? "integrity verified" : "integrity check FAILED") : "not downloaded"} ({model.path})
+            </p>
+          )}
+        </fieldset>
         <fieldset className="border rounded p-2 space-y-1 dark:border-neutral-600">
           <legend className="text-sm font-bold px-1">Database encryption</legend>
           <p className="text-xs text-gray-500 dark:text-gray-400">

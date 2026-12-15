@@ -14,16 +14,22 @@ export default function AskPanel({
   open,
   onClose,
   onNavigate,
+  onCaptureCanvasImage,
 }: {
   open: boolean;
   onClose: () => void;
   onNavigate: (boardId: number) => void;
+  /** PNG data URL of the current canvas, for vision models. */
+  onCaptureCanvasImage?: () => Promise<string | null>;
 }) {
   const [question, setQuestion] = useState("");
   const [answer, setAnswer] = useState("");
   const [sources, setSources] = useState<RetrievedDoc[]>([]);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState("");
+  const [attachedImage, setAttachedImage] = useState<string | null>(null);
+  const [includeCanvas, setIncludeCanvas] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const trapRef = useRef<HTMLDivElement>(null);
   useFocusTrap(trapRef, open);
@@ -74,19 +80,32 @@ export default function AskPanel({
     try {
       const docs = await retrieve(q);
       setSources(docs);
-      if (!docs.length) {
+      // Vision: an attached/canvas image can answer even without note hits.
+      let image: string | undefined;
+      if (attachedImage) image = attachedImage;
+      else if (includeCanvas && onCaptureCanvasImage) image = (await onCaptureCanvasImage().catch(() => null)) ?? undefined;
+      if (!docs.length && !image) {
         setAnswer("No notes matched your question. Try different keywords.");
         return;
       }
+      const prompt = docs.length
+        ? buildAskPrompt(q, docs)
+        : `Answer this question about the attached image/canvas screenshot. If it cannot be answered from the image, say so plainly.\n\nQuestion: ${q}`;
       try {
-        const full = await llmStream(buildAskPrompt(q, docs), {
+        const full = await llmStream(prompt, {
           signal: ctrl.signal,
           onToken: (acc) => setAnswer(acc),
+          image,
         });
         setAnswer(full);
       } catch (e) {
         if (ctrl.signal.aborted || String(e) === "Error: cancelled") {
           setNote("Stopped — showing the partial answer above.");
+          return;
+        }
+        if (String(e).includes("text-only")) {
+          setNote(String(e).replace(/^Error:\s*/, ""));
+          setAnswer("");
           return;
         }
         setNote(`Local AI unavailable (${String(e)}). Showing matching excerpts instead.`);
@@ -129,6 +148,50 @@ export default function AskPanel({
             </button>
           )}
         </form>
+        <div className="flex items-center gap-2 mb-2 flex-wrap text-xs">
+          <button
+            type="button"
+            className="border rounded px-2 py-1 disabled:opacity-50"
+            disabled={busy || !!attachedImage}
+            onClick={() => fileRef.current?.click()}
+            title="Attach an image for a vision model to look at"
+          >
+            📷 Attach image
+          </button>
+          <input
+            ref={fileRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            aria-label="Attach image file"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (!f) return;
+              const r = new FileReader();
+              r.onload = () => setAttachedImage(String(r.result));
+              r.onerror = () => setNote("Could not read that image file.");
+              r.readAsDataURL(f);
+              e.target.value = "";
+            }}
+          />
+          <label className="flex items-center gap-1">
+            <input
+              type="checkbox"
+              checked={includeCanvas}
+              disabled={busy || !onCaptureCanvasImage || !!attachedImage}
+              onChange={(e) => setIncludeCanvas(e.target.checked)}
+            />
+            Look at current canvas
+          </label>
+          {attachedImage && (
+            <span className="flex items-center gap-1">
+              <img src={attachedImage} alt="Attached" className="h-8 w-8 object-cover border rounded" />
+              <button type="button" className="border rounded px-1" onClick={() => setAttachedImage(null)} aria-label="Remove attached image">
+                ✕
+              </button>
+            </span>
+          )}
+        </div>
         {note && <div className="text-xs text-gray-500 dark:text-gray-400 mb-2">{note}</div>}
         {answer && (
           <div className="border rounded p-2 mb-2 max-h-72 overflow-auto whitespace-pre-wrap text-sm" aria-live="polite">

@@ -18,8 +18,19 @@ export type Settings = {
   data_dir: string | null;
   enc_salt?: string | null;
   enc_verifier?: string | null;
+  active_model?: string;
 };
-export type ModelInfo = { path: string; exists: boolean; verified: boolean; file: string; part_bytes: number };
+export type ModelInfo = { path: string; exists: boolean; verified: boolean; file: string; part_bytes: number; id: string; vision: boolean };
+export type ModelListItem = {
+  id: string;
+  name: string;
+  description: string;
+  vision: boolean;
+  downloaded: boolean;
+  active: boolean;
+  size_bytes: number;
+  part_bytes: number;
+};
 export type SaveSettingsResult = { settings: Settings; restart_error: string | null };
 
 export const api = {
@@ -48,7 +59,10 @@ export const api = {
   search: (query: string) => invoke<SearchHit[]>("search", { query }),
   modelExists: () => invoke<boolean>("model_exists"),
   modelInfo: () => invoke<ModelInfo>("model_info"),
-  downloadModel: () => invoke<void>("download_model"),
+  listModels: () => invoke<ModelListItem[]>("list_models"),
+  downloadModel: (id: string) => invoke<void>("download_model", { id }),
+  deleteModel: (id: string) => invoke<void>("delete_model", { id }),
+  setActiveModel: (id: string) => invoke<SaveSettingsResult>("set_active_model", { id }),
   getSettings: () => invoke<Settings>("get_settings"),
   dbLocked: () => invoke<boolean>("db_locked"),
   unlockDatabase: (passphrase: string) => invoke<void>("unlock_database", { passphrase }),

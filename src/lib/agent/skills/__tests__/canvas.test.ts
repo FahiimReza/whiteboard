@@ -130,4 +130,36 @@ describe("canvas skill", () => {
     expect(r.change).toBeUndefined();
     expect(r.message).toContain("Build");
   });
+
+  it("check mode with a canvas screenshot describes it via the vision callback", async () => {
+    let seenImage = "";
+    const r = await runWithVerifier(
+      inputFor(undefined, {
+        mode: "check",
+        imageDataUrl: "data:image/png;base64,AAA",
+        llmImage: async (_p, img) => {
+          seenImage = img;
+          return "I see a box labeled Deploy with an arrow to Test.";
+        },
+      }),
+    );
+    expect(seenImage).toContain("base64");
+    expect(r.message).toContain("Deploy");
+    expect(r.change).toBeUndefined();
+  });
+
+  it("do mode prefers the image callback when a screenshot is attached", async () => {
+    let usedImage = false;
+    const r = await runWithVerifier(
+      inputFor(async () => FLOW, {
+        imageDataUrl: "data:image/png;base64,AAA",
+        llmImage: async () => {
+          usedImage = true;
+          return FLOW;
+        },
+      }),
+    );
+    expect(usedImage).toBe(true);
+    expect(r.change?.elements?.length).toBeGreaterThan(0);
+  });
 });

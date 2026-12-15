@@ -178,6 +178,7 @@ pub fn find_exe(app: &AppHandle) -> Option<std::path::PathBuf> {
 #[derive(Clone)]
 struct RespawnCtx {
     model: std::path::PathBuf,
+    mmproj: Option<std::path::PathBuf>,
     ngl: i32,
     threads: i32,
     ctx: i32,
@@ -205,11 +206,13 @@ fn write_pidfile(app: &AppHandle, child: &Child) -> Option<std::path::PathBuf> {
 
 /// Build and spawn one llama-server process with the given GPU layer count.
 /// Shared by the initial spawn and every supervisor respawn.
+#[allow(clippy::too_many_arguments)]
 fn spawn_child(
     app: &AppHandle,
     port: u16,
     token: &str,
     model: &std::path::Path,
+    mmproj: Option<&std::path::Path>,
     ngl: i32,
     threads: i32,
     ctx_size: i32,
@@ -220,6 +223,11 @@ fn spawn_child(
     let exe_dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let mut cmd = Command::new(&exe);
     cmd.args(["--host", "127.0.0.1", "--port", &port.to_string(), "--api-key", token, "-m", &model.to_string_lossy(), "-c", &ctx_size.to_string(), "--parallel", "1", "--jinja", "--metrics", "-ngl", &ngl.to_string()]);
+    if let Some(mmproj) = mmproj {
+        // Vision projector: loaded next to the model; image requests then
+        // work over the standard OpenAI-style image_url content parts.
+        cmd.args(["--mmproj", &mmproj.to_string_lossy(), "--image-min-tokens", "1024"]);
+    }
     if threads > 0 {
         cmd.args(["--threads", &threads.to_string()]);
     }
@@ -303,7 +311,7 @@ fn respawn(
     eff_ngl: i32,
 ) -> Result<(), String> {
     clear_child(child);
-    let new_child = spawn_child(app, port, token, &ctx.model, eff_ngl, ctx.threads, ctx.ctx)?;
+    let new_child = spawn_child(app, port, token, &ctx.model, ctx.mmproj.as_deref(), eff_ngl, ctx.threads, ctx.ctx)?;
     let _ = write_pidfile(app, &new_child);
     if let Ok(mut guard) = child.lock() {
         *guard = Some(new_child);
@@ -323,17 +331,18 @@ fn sleep_unless_gone(child: &Arc<Mutex<Option<Child>>>, secs: u64) -> bool {
     !matches!(child_state(child), ChildState::Gone)
 }
 
-pub fn spawn(app: AppHandle, port: u16, token: String, model: std::path::PathBuf, settings: &Settings) -> Result<Sidecar, String> {
+pub fn spawn(app: AppHandle, port: u16, token: String, model: std::path::PathBuf, mmproj: Option<std::path::PathBuf>, settings: &Settings) -> Result<Sidecar, String> {
     if !model.is_file() {
         return Err(format!("model-not-downloaded:{}", model.display()));
     }
     let ctx = RespawnCtx {
         model: model.clone(),
+        mmproj: mmproj.clone(),
         ngl: settings.ngl,
         threads: settings.threads,
         ctx: settings.ctx,
     };
-    let child = spawn_child(&app, port, &token, &model, settings.ngl, settings.threads, settings.ctx)?;
+    let child = spawn_child(&app, port, &token, &model, mmproj.as_deref(), settings.ngl, settings.threads, settings.ctx)?;
     let pid_path = write_pidfile(&app, &child);
     let sc = Sidecar { child: Arc::new(Mutex::new(Some(child))), port, token: token.clone(), pid_path };
     let app2 = app.clone();

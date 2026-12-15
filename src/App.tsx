@@ -188,6 +188,29 @@ export default function App() {
     }
   }, [skillsVersion]);
 
+  // PNG data URL of the current canvas for vision models (null when empty).
+  const captureCanvasDataUrl = useCallback(async (): Promise<string | null> => {
+    const live = elementsRef.current.filter((el: any) => !el.isDeleted);
+    const exApi = apiRef.current;
+    if (!live.length || !exApi) return null;
+    try {
+      const blob = await exportToBlob({
+        elements: elementsRef.current as any,
+        appState: { exportBackground: true },
+        files: exApi.getFiles?.() ?? {},
+        mimeType: "image/png",
+      });
+      return await new Promise<string>((resolve, reject) => {
+        const r = new FileReader();
+        r.onload = () => resolve(String(r.result));
+        r.onerror = () => reject(new Error("Could not render the canvas for the vision model."));
+        r.readAsDataURL(blob);
+      });
+    } catch {
+      return null;
+    }
+  }, []);
+
   const runSkill = useCallback(
     async (message: string) => {
       if (!agent) {
@@ -247,6 +270,11 @@ export default function App() {
         setBackupMsg(`Unknown skill "${skillId}".`);
         return;
       }
+      // Vision: the canvas skill gets a screenshot of the current board so
+      // the model can see existing elements (vision models only; llmComplete
+      // rejects images on text models with a clear message).
+      const canvasImage =
+        skill.id === "canvas" ? await captureCanvasDataUrl().catch(() => null) : null;
       const input = {
         skill,
         mode: routeMode,
@@ -254,6 +282,9 @@ export default function App() {
         context,
         boardId: activeId,
         llm: (prompt: string) => llmComplete(prompt, {}, undefined, { temperature: 0.4 }),
+        imageDataUrl: canvasImage,
+        llmImage: (prompt: string, imageDataUrl: string) =>
+          llmComplete(prompt, {}, undefined, { temperature: 0.4, image: imageDataUrl }),
       };
       const result = await agent.orchestrator.run(input, { boardId: activeId });
       const caveat =
@@ -287,7 +318,7 @@ export default function App() {
         setSkillBusy(false);
       }
     },
-    [agent, activeId, activeSkillId, skillMode, note, boards],
+    [agent, activeId, activeSkillId, skillMode, note, boards, captureCanvasDataUrl],
   );
 
   const runContinue = useCallback(async () => {
@@ -1333,7 +1364,7 @@ export default function App() {
             }
           }}
         />
-        <AskPanel open={askOpen} onClose={() => setAskOpen(false)} onNavigate={(id) => selectBoard(id)} />
+        <AskPanel open={askOpen} onClose={() => setAskOpen(false)} onNavigate={(id) => selectBoard(id)} onCaptureCanvasImage={captureCanvasDataUrl} />
         <SkillsBar
           open={skillsOpen}
           onClose={() => setSkillsOpen(false)}

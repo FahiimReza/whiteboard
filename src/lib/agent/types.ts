@@ -174,6 +174,10 @@ export type SkillRunInput = {
   boardId?: number;         // active board, for per-board state (study weak topics, …)
   /** Model callback provided by the caller (FakeLLM in tests, llmComplete in the app). */
   llm?: (prompt: string) => Promise<string>;
+  /** Optional canvas screenshot (data URL) for vision-capable runs. */
+  imageDataUrl?: string | null;
+  /** Image-aware model callback; canvas skill prefers it when an image is attached. */
+  llmImage?: (prompt: string, imageDataUrl: string) => Promise<string>;
   signal?: AbortSignal;
 };
 

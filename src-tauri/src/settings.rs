@@ -17,6 +17,10 @@ fn default_ctx() -> i32 {
     8192
 }
 
+fn default_active_model() -> String {
+    "qwen3-4b".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     // Per-field defaults: a partial settings.json keeps its valid fields
@@ -39,6 +43,9 @@ pub struct Settings {
     /// Hex-encoded passphrase verifier (#18); never key material itself.
     #[serde(default)]
     pub enc_verifier: Option<String>,
+    /// Active model id from the model_manager catalog (e.g. "bonsai-2-4b").
+    #[serde(default = "default_active_model")]
+    pub active_model: String,
 }
 
 impl Default for Settings {
@@ -51,6 +58,7 @@ impl Default for Settings {
             data_dir: None,
             enc_salt: None,
             enc_verifier: None,
+            active_model: default_active_model(),
         }
     }
 }
@@ -67,6 +75,9 @@ impl Settings {
             && d.trim().is_empty() {
                 self.data_dir = None;
             }
+        if crate::model_manager::spec(&self.active_model).is_none() {
+            self.active_model = default_active_model();
+        }
         self
     }
 }
@@ -101,13 +112,13 @@ mod tests {
 
     #[test]
     fn clamped_bounds() {
-        let s = Settings { ngl: 5000, threads: -3, ctx: 10, theme: "bogus".into(), data_dir: Some("  ".into()), enc_salt: Some("00".into()), enc_verifier: None }.clamped();
+        let s = Settings { ngl: 5000, threads: -3, ctx: 10, theme: "bogus".into(), data_dir: Some("  ".into()), enc_salt: Some("00".into()), enc_verifier: None, active_model: "qwen3-4b".into() }.clamped();
         assert_eq!(s.ngl, 999);
         assert_eq!(s.threads, 0);
         assert_eq!(s.ctx, 512);
         assert_eq!(s.theme, "system");
         assert_eq!(s.data_dir, None);
-        let s = Settings { ngl: -1, threads: 100, ctx: 999_999, theme: "dark".into(), data_dir: None, enc_salt: None, enc_verifier: None }.clamped();
+        let s = Settings { ngl: -1, threads: 100, ctx: 999_999, theme: "dark".into(), data_dir: None, enc_salt: None, enc_verifier: None, active_model: "qwen3-4b".into() }.clamped();
         assert_eq!(s.ngl, 0);
         assert_eq!(s.threads, 64);
         assert_eq!(s.ctx, 131072);
@@ -121,7 +132,7 @@ mod tests {
         let d = load(&dir);
         assert_eq!(d.ctx, 8192);
         assert_eq!(d.theme, "system");
-        let s = Settings { ngl: 42, threads: 8, ctx: 4096, theme: "light".into(), data_dir: Some("C:\\data".into()), enc_salt: None, enc_verifier: None };
+        let s = Settings { ngl: 42, threads: 8, ctx: 4096, theme: "light".into(), data_dir: Some("C:\\data".into()), enc_salt: None, enc_verifier: None, active_model: "qwen3-4b".into() };
         save(&dir, &s).unwrap();
         let loaded = load(&dir);
         assert_eq!(loaded.ngl, 42);

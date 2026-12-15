@@ -1,7 +1,38 @@
 import { invoke } from "@tauri-apps/api/core";
 
-async function llmEndpoint(): Promise<[number, string]> {
-  return invoke<[number, string]>("llm_info");
+async function llmEndpoint(): Promise<[number, string, string, boolean]> {
+  return invoke<[number, string, string, boolean]>("llm_info");
+}
+
+/** Active model id + whether it accepts image input (vision models). */
+export async function llmModelInfo(): Promise<{ modelId: string; vision: boolean }> {
+  const [, , modelId, vision] = await llmEndpoint();
+  return { modelId, vision };
+}
+
+async function requireVision(image: string | undefined): Promise<void> {
+  if (!image) return;
+  const { vision } = await llmModelInfo();
+  if (!vision) {
+    throw new Error(
+      "The active AI model is text-only and cannot see images. Download and switch to a vision model (e.g. Bonsai 2 4B) in Settings → AI models.",
+    );
+  }
+}
+
+type ChatContent =
+  | string
+  | [
+      { type: "text"; text: string },
+      { type: "image_url"; image_url: { url: string } },
+    ];
+
+function userContent(prompt: string, image?: string): ChatContent {
+  if (!image) return prompt;
+  return [
+    { type: "text", text: prompt },
+    { type: "image_url", image_url: { url: image } },
+  ];
 }
 
 function unreachable(port: number, e: unknown): Error {
@@ -20,8 +51,9 @@ export async function llmComplete(
   prompt: string,
   schema: unknown,
   signal?: AbortSignal,
-  opts: { temperature?: number } = {},
+  opts: { temperature?: number; image?: string } = {},
 ): Promise<string> {
+  await requireVision(opts.image);
   const [port, token] = await llmEndpoint();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 300_000);
@@ -34,7 +66,7 @@ export async function llmComplete(
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
       body: JSON.stringify({
         model: "local",
-        messages: [{ role: "user", content: prompt }],
+        messages: [{ role: "user", content: userContent(prompt, opts.image) }],
         response_format: { type: "json_schema", json_schema: { name: "out", schema, strict: true } },
         temperature: opts.temperature ?? 0.2,
       }),
@@ -67,8 +99,9 @@ export async function llmComplete(
  */
 export async function llmStream(
   prompt: string,
-  opts: { signal?: AbortSignal; onToken?: (accumulated: string) => void } = {},
+  opts: { signal?: AbortSignal; onToken?: (accumulated: string) => void; image?: string } = {},
 ): Promise<string> {
+  await requireVision(opts.image);
   const [port, token] = await llmEndpoint();
   let res: Response;
   try {
@@ -77,7 +110,7 @@ export async function llmStream(
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
       body: JSON.stringify({
         model: "local",
-        messages: [{ role: "user", content: prompt }],
+        messages: [{ role: "user", content: userContent(prompt, opts.image) }],
         stream: true,
         temperature: 0.3,
       }),

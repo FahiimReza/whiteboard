@@ -158,6 +158,7 @@ fn encrypt_db_on_exit(app: &AppHandle) {
 
 #[derive(Serialize, Clone)]
 struct DownloadProgress {
+    id: String,
     downloaded: u64,
     total: u64,
 }
@@ -178,8 +179,8 @@ fn resolve_data_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     })
 }
 
-fn model_file(dir: &std::path::Path) -> std::path::PathBuf {
-    model_manager::model_path(dir.to_path_buf())
+fn active_spec(settings: &settings::Settings) -> &'static model_manager::ModelSpec {
+    model_manager::active_spec(&settings.active_model)
 }
 
 /// Record a failed sidecar start in managed state (placeholder when none
@@ -200,17 +201,19 @@ fn sidecar_failed(app: &AppHandle, port: u16, token: String) {
 /// target is invalid is avoided by checking inputs first via spawn()).
 fn restart_sidecar(app: &AppHandle, settings: &settings::Settings) -> Result<(), String> {
     let dir = resolve_data_dir(app)?;
-    let model = model_file(&dir);
+    let spec = active_spec(settings);
+    let model = model_manager::file_path(&dir, spec.main_file());
+    let mmproj = model_manager::mmproj_path(&dir, spec);
     let port = free_port();
     let token = random_token();
     // Verify the model before spawning (cached by size+mtime, so this is
     // free after the first check in this process). On mismatch, do not
     // start the sidecar; the UI offers a re-download.
     if model.is_file() {
-        match model_manager::verify_model(&model) {
+        match model_manager::verify_model(&model, spec.main_file().sha256) {
             Ok(true) => {}
             Ok(false) => {
-                let msg = "The downloaded model failed its SHA-256 integrity check and was not started. Use \"Re-download model\" in the sidebar to fetch a clean copy.";
+                let msg = "The downloaded model failed its SHA-256 integrity check and was not started. Delete and re-download it in Settings → AI models.";
                 emit_status(app, "missing-model", port, Some(msg.to_string()));
                 sidecar_failed(app, port, token);
                 return Err("model-sha-mismatch".to_string());
@@ -222,7 +225,7 @@ fn restart_sidecar(app: &AppHandle, settings: &settings::Settings) -> Result<(),
     if let Some(state) = app.try_state::<SharedSidecar>() {
         state.lock().map_err(|e| e.to_string())?.kill_child();
     }
-    match llm_sidecar::spawn(app.clone(), port, token.clone(), model, settings) {
+    match llm_sidecar::spawn(app.clone(), port, token.clone(), model, mmproj, settings) {
         Ok(sc) => {
             if let Some(state) = app.try_state::<SharedSidecar>() {
                 *state.lock().map_err(|e| e.to_string())? = sc;
@@ -417,9 +420,13 @@ fn restart_llm(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn llm_info(state: tauri::State<'_, SharedSidecar>) -> Result<(u16, String), String> {
+fn llm_info(app: AppHandle, state: tauri::State<'_, SharedSidecar>) -> Result<(u16, String, String, bool), String> {
     let sc = state.lock().map_err(|e| e.to_string())?;
-    Ok((sc.port, sc.token.clone()))
+    // Active-model capability comes from settings (valid even when the
+    // sidecar is down): id + whether image input is supported.
+    let settings = settings::load(&resolve_data_dir(&app)?);
+    let spec = active_spec(&settings);
+    Ok((sc.port, sc.token.clone(), spec.id.to_string(), spec.vision))
 }
 
 #[tauri::command]
@@ -461,12 +468,14 @@ fn save_settings(app: AppHandle, settings: settings::Settings) -> Result<SaveSet
 }
 
 #[tauri::command]
-async fn download_model(app: AppHandle) -> Result<(), String> {
+async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
+    let spec = model_manager::spec(&id).ok_or_else(|| format!("unknown model id: {id}"))?;
     let dir = resolve_data_dir(&app)?;
     let app2 = app.clone();
     let last_emit = Arc::new(Mutex::new(std::time::Instant::now()));
+    let pid = id.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        model_manager::download(dir.clone(), |downloaded, total| {
+        model_manager::download_spec(dir.clone(), spec, |downloaded, total| {
             let should = last_emit.lock().map(|mut t| {
                 if t.elapsed() >= std::time::Duration::from_millis(200) {
                     *t = std::time::Instant::now();
@@ -476,25 +485,85 @@ async fn download_model(app: AppHandle) -> Result<(), String> {
                 }
             }).unwrap_or(false);
             if should {
-                let _ = app2.emit("model:download-progress", DownloadProgress { downloaded, total });
+                let _ = app2.emit("model:download-progress", DownloadProgress { id: pid.clone(), downloaded, total });
             }
         })
     })
     .await
     .map_err(|e| e.to_string())??;
-    let _ = app.emit("model:download-progress", DownloadProgress { downloaded: 1, total: 1 });
-    // Model is now present: start the sidecar with saved settings.
+    let _ = app.emit("model:download-progress", DownloadProgress { id: id.clone(), downloaded: 1, total: 1 });
+    // Start/refresh the sidecar when the downloaded model is the active one.
     let s = settings::load(&resolve_data_dir(&app)?);
-    if let Err(e) = restart_sidecar(&app, &s) {
+    if s.active_model == id
+        && let Err(e) = restart_sidecar(&app, &s) {
         eprintln!("whiteboard: sidecar start after model download failed: {e}");
     }
     Ok(())
 }
 
+#[derive(Serialize)]
+struct ModelListItem {
+    id: String,
+    name: String,
+    description: String,
+    vision: bool,
+    downloaded: bool,
+    active: bool,
+    size_bytes: u64,
+    part_bytes: u64,
+}
+
+#[tauri::command]
+fn list_models(app: AppHandle) -> Result<Vec<ModelListItem>, String> {
+    let dir = resolve_data_dir(&app)?;
+    let settings = settings::load(&dir);
+    Ok(model_manager::MODELS
+        .iter()
+        .map(|m| ModelListItem {
+            id: m.id.to_string(),
+            name: m.name.to_string(),
+            description: m.description.to_string(),
+            vision: m.vision,
+            downloaded: model_manager::spec_downloaded(&dir, m),
+            active: settings.active_model == m.id,
+            size_bytes: m.total_bytes(),
+            part_bytes: m.files.iter().map(|f| model_manager::part_len_for(&dir, f)).sum(),
+        })
+        .collect())
+}
+
+#[tauri::command]
+fn delete_model(app: AppHandle, id: String) -> Result<(), String> {
+    let spec = model_manager::spec(&id).ok_or_else(|| format!("unknown model id: {id}"))?;
+    let dir = resolve_data_dir(&app)?;
+    model_manager::delete_spec_files(&dir, spec)
+}
+
+#[tauri::command]
+fn set_active_model(app: AppHandle, id: String) -> Result<SaveSettingsResult, String> {
+    if model_manager::spec(&id).is_none() {
+        return Err(format!("unknown model id: {id}"));
+    }
+    let dir = resolve_data_dir(&app)?;
+    let mut settings = settings::load(&dir);
+    settings.active_model = id;
+    settings::save(&dir, &settings)?;
+    if let Ok(default_dir) = app_data(&app)
+        && default_dir != dir
+    {
+        let _ = settings::save(&default_dir, &settings);
+    }
+    let restart_error = restart_sidecar(&app, &settings).err();
+    Ok(SaveSettingsResult { settings, restart_error })
+}
+
 #[tauri::command]
 fn model_exists(app: AppHandle) -> bool {
     match resolve_data_dir(&app) {
-        Ok(dir) => model_manager::exists(dir),
+        Ok(dir) => {
+            let s = settings::load(&dir);
+            model_manager::spec_downloaded(&dir, active_spec(&s))
+        }
         Err(_) => false,
     }
 }
@@ -507,20 +576,26 @@ struct ModelInfo {
     verified: bool,
     file: String,
     part_bytes: u64,
+    id: String,
+    vision: bool,
 }
 
 #[tauri::command]
 fn model_info(app: AppHandle) -> Result<ModelInfo, String> {
     let dir = resolve_data_dir(&app)?;
-    let path = model_file(&dir);
-    let exists = path.is_file();
-    let verified = exists && model_manager::verify_model(&path).unwrap_or(false);
+    let s = settings::load(&dir);
+    let spec = active_spec(&s);
+    let path = model_manager::file_path(&dir, spec.main_file());
+    let exists = model_manager::spec_downloaded(&dir, spec);
+    let verified = exists && model_manager::verify_model(&path, spec.main_file().sha256).unwrap_or(false);
     Ok(ModelInfo {
         exists,
         verified,
-        file: model_manager::MODEL_FILE.to_string(),
+        file: spec.main_file().file.to_string(),
         path: path.display().to_string(),
-        part_bytes: model_manager::part_len(&dir),
+        part_bytes: model_manager::part_len_for(&dir, spec.main_file()),
+        id: spec.id.to_string(),
+        vision: spec.vision,
     })
 }
 
@@ -563,7 +638,7 @@ pub fn run() {
             create_snapshot, list_history, get_history, restore_history, history_stats, prune_history,
             get_canvas, save_canvas, get_note, save_note, search,
             db_locked, unlock_database, set_encryption, disable_encryption, restart_llm,
-            llm_info, download_model, model_exists, model_info, get_settings, save_settings
+            llm_info, download_model, model_exists, model_info, list_models, delete_model, set_active_model, get_settings, save_settings
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application");
