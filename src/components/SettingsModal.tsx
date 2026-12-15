@@ -141,7 +141,7 @@ export default function SettingsModal({
           <legend className="text-sm font-bold px-1">Database encryption</legend>
           <p className="text-xs text-gray-500 dark:text-gray-400">
             {encVerifier
-              ? "Enabled — basic protection. Your database is stored encrypted on disk (PBKDF2-HMAC-SHA256, 100k iterations) and is decrypted only in memory while the app runs: no readable copy is written to disk, even if the app crashes. Changes are re-encrypted at least every 30 seconds and on exit, so a crash can lose up to ~30 seconds of edits. WARNING: if you lose or forget this passphrase, the database cannot be recovered — export a backup (ZIP) first so you always have a way back."
+              ? "Enabled — basic protection. Your database is stored encrypted on disk (PBKDF2-HMAC-SHA256, 100k iterations) and is decrypted only in memory while the app runs: no readable copy is written to disk, even if the app crashes. Changes are re-encrypted at least every 30 seconds and on exit, so a crash can lose up to ~30 seconds of edits. Disabling encryption requires entering the current passphrase. WARNING: if you lose or forget this passphrase, the database cannot be recovered — export a backup (ZIP) first so you always have a way back."
               : "Disabled: the database file is stored in plaintext. Enabling gives basic protection only: the DB is encrypted on disk (PBKDF2-HMAC-SHA256, 100k iterations) and held only in memory while running. WARNING: a lost passphrase cannot be recovered — export a backup first."}
           </p>
           <div className="flex gap-1">
@@ -175,15 +175,17 @@ export default function SettingsModal({
             {encVerifier && (
               <button
                 className="border border-red-400 text-red-600 rounded px-2 py-1 text-sm disabled:opacity-50"
-                disabled={encBusy}
+                disabled={encBusy || newPassphrase.length === 0}
+                title="Enter your current passphrase in the field, then click Disable"
                 onClick={async () => {
-                  if (!(await confirmAsync("Disable database encryption? The DB will be stored in plaintext from now on. (Disabling does not need the passphrase again — anyone who can use the unlocked app can turn this off.)"))) return;
+                  if (!(await confirmAsync("Disable database encryption? The DB will be stored in plaintext from now on. You must enter your current passphrase (in the field above) to confirm."))) return;
                   setEncBusy(true);
                   api
-                    .disableEncryption()
+                    .disableEncryption(newPassphrase)
                     .then((s) => {
                       setEncSalt(s.enc_salt ?? null);
                       setEncVerifier(s.enc_verifier ?? null);
+                      setNewPassphrase("");
                     })
                     .catch((e) => setError(String(e)))
                     .finally(() => setEncBusy(false));

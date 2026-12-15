@@ -360,12 +360,32 @@ fn set_encryption(app: AppHandle, passphrase: String, state: tauri::State<'_, Sh
 }
 
 #[tauri::command]
-fn disable_encryption(app: AppHandle, state: tauri::State<'_, SharedDb>) -> Result<settings::Settings, String> {
+fn disable_encryption(app: AppHandle, passphrase: String, state: tauri::State<'_, SharedDb>) -> Result<settings::Settings, String> {
     let dir = resolve_data_dir(&app)?;
     let (_plain, encrypted) = db_paths(&dir);
     let mut guard = state.lock().map_err(|e| e.to_string())?;
     if guard.db.is_none() && encrypted_db_path(&dir).is_some() {
         return Err("unlock the database before changing encryption settings".into());
+    }
+    // Disabling encryption requires the current passphrase (#18): prove
+    // knowledge against the stored verifier (or, failing that, the
+    // passphrase this session unlocked with) before touching any files.
+    let stored = settings::load(&dir);
+    let encryption_enabled = stored.enc_verifier.is_some() || guard.passphrase.is_some();
+    if encryption_enabled {
+        let ok = match (&stored.enc_salt, &stored.enc_verifier) {
+            (Some(salt_hex), Some(verifier)) => enc::verify_passphrase(&passphrase, salt_hex, verifier),
+            _ => match &guard.passphrase {
+                Some(current) => {
+                    !passphrase.is_empty()
+                        && enc::constant_time_eq(passphrase.as_bytes(), current.as_bytes())
+                }
+                None => false,
+            },
+        };
+        if !ok {
+            return Err("incorrect passphrase — encryption is still enabled".into());
+        }
     }
     if let Some(db) = &guard.db {
         // Write the plaintext DB back out (consciously unencrypting).

@@ -78,6 +78,15 @@ pub fn verifier_hex(passphrase: &str, salt: &[u8]) -> String {
     to_hex(&hmac_sha256(&keys.mac, b"wb-verify-v1"))
 }
 
+/// Constant-time check of a candidate passphrase against the stored
+/// salt/verifier pair (hex). Used to gate disabling encryption (#18):
+/// turning encryption off requires proving knowledge of the passphrase.
+pub fn verify_passphrase(passphrase: &str, salt_hex: &str, expected_verifier_hex: &str) -> bool {
+    let Ok(salt) = from_hex(salt_hex) else { return false };
+    let candidate = verifier_hex(passphrase, &salt);
+    constant_time_eq(candidate.as_bytes(), expected_verifier_hex.as_bytes())
+}
+
 pub fn random_salt() -> Result<[u8; SALT_LEN], String> {
     let mut salt = [0u8; SALT_LEN];
     getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
@@ -144,7 +153,7 @@ pub fn decrypt_bytes(passphrase: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(plain)
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -221,5 +230,17 @@ mod tests {
         let b = encrypt_bytes("pw", &salt, b"same").unwrap();
         assert_ne!(a, b, "random nonce per encryption");
         assert_eq!(from_hex(&v).unwrap().len(), 32);
+    }
+
+    #[test]
+    fn verify_passphrase_accepts_only_the_right_passphrase() {
+        let salt = random_salt().unwrap();
+        let salt_hex = to_hex(&salt);
+        let stored = verifier_hex("correct-horse", &salt);
+        assert!(verify_passphrase("correct-horse", &salt_hex, &stored));
+        assert!(!verify_passphrase("wrong-horse", &salt_hex, &stored));
+        assert!(!verify_passphrase("", &salt_hex, &stored));
+        assert!(!verify_passphrase("correct-horse", "zz-not-hex", &stored));
+        assert!(!verify_passphrase("correct-horse", &salt_hex, "00"));
     }
 }

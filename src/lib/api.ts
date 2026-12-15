@@ -53,6 +53,6 @@ export const api = {
   dbLocked: () => invoke<boolean>("db_locked"),
   unlockDatabase: (passphrase: string) => invoke<void>("unlock_database", { passphrase }),
   setEncryption: (passphrase: string) => invoke<Settings>("set_encryption", { passphrase }),
-  disableEncryption: () => invoke<Settings>("disable_encryption"),
+  disableEncryption: (passphrase: string) => invoke<Settings>("disable_encryption", { passphrase }),
   saveSettings: (settings: Settings) => invoke<SaveSettingsResult>("save_settings", { settings }),
 };
