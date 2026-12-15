@@ -50,8 +50,25 @@ pub struct HistorySnapshot {
     pub note_text: String,
 }
 
+/// Aggregate history storage for Settings (#15): stored (compressed) bytes.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct HistoryStats {
+    pub snapshots: i64,
+    pub total_bytes: i64,
+}
+
+/// Outcome of a history prune (Settings): rows deleted and bytes freed.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct PruneResult {
+    pub deleted: i64,
+    pub freed_bytes: i64,
+}
+
 pub const HISTORY_KEEP_PER_BOARD: i64 = 50;
 pub const HISTORY_AUTO_THROTTLE_SECS: i64 = 60;
+/// Per-board ceiling on stored (compressed) history bytes (#15 size cap):
+/// oldest snapshots are pruned first, count and byte caps both apply.
+pub const HISTORY_MAX_BYTES_PER_BOARD: i64 = 8 * 1024 * 1024;
 
 /// Current schema version, stored in `PRAGMA user_version`.
 /// v1 (2026-12-15): baseline schema + FTS upkeep triggers on boards/notes
@@ -59,7 +76,9 @@ pub const HISTORY_AUTO_THROTTLE_SECS: i64 = 60;
 /// v2: `images` table — embedded canvas images stored once as hash-keyed
 /// blobs; canvas JSON in `canvas_snapshots`/`board_history` references them
 /// by `wbHash` instead of inline data URLs (dedupes identical images).
-pub const SCHEMA_VERSION: i64 = 2;
+/// v3: history snapshots stored zlib-compressed (`canvas_z`/`note_z` blobs
+/// + original length columns); per-board byte cap joins the count cap.
+pub const SCHEMA_VERSION: i64 = 3;
 
 fn parse_tags(raw: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
@@ -153,6 +172,34 @@ fn sha256_hex(bytes: &[u8]) -> String {
         hex.push_str(&format!("{b:02x}"));
     }
     hex
+}
+
+// --- History snapshot compression (v3): zlib blobs so repeated canvas JSON
+// costs a fraction of its plaintext size in `board_history`.
+
+fn compress_str(s: &str) -> Vec<u8> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    let _ = enc.write_all(s.as_bytes());
+    enc.finish().unwrap_or_default()
+}
+
+fn decompress_str(bytes: &[u8]) -> Result<String, String> {
+    use flate2::read::ZlibDecoder;
+    use std::io::Read;
+    let mut out = String::new();
+    ZlibDecoder::new(bytes)
+        .read_to_string(&mut out)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Stored byte size of one history row (compressed blobs + any legacy text).
+fn history_row_bytes_sql() -> &'static str {
+    "LENGTH(COALESCE(canvas_z,'')) + LENGTH(COALESCE(note_z,'')) \
+     + LENGTH(canvas_json) + LENGTH(note_text)"
 }
 
 /// Move every base64 `dataURL` in the canvas files map into the `images`
@@ -342,6 +389,9 @@ impl Db {
         if version < 2 {
             self.migrate_to_v2(&conn)?;
         }
+        if version < 3 {
+            self.migrate_to_v3(&conn)?;
+        }
         // ensure at least one board (FTS row comes from the boards trigger)
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM boards", [], |r| r.get(0))
@@ -504,6 +554,51 @@ impl Db {
                     .map_err(|e| e.to_string())?;
                 }
             }
+        }
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// v2 -> v3: history snapshots move to zlib-compressed blobs. Existing
+    /// plaintext rows are compressed into `canvas_z`/`note_z` (original
+    /// lengths kept in `canvas_len`/`note_len` for display) and their text
+    /// columns emptied, reclaiming the duplicated space.
+    fn migrate_to_v3(&self, conn: &Connection) -> Result<(), String> {
+        for stmt in [
+            "ALTER TABLE board_history ADD COLUMN canvas_z BLOB",
+            "ALTER TABLE board_history ADD COLUMN note_z BLOB",
+            "ALTER TABLE board_history ADD COLUMN canvas_len INTEGER",
+            "ALTER TABLE board_history ADD COLUMN note_len INTEGER",
+        ] {
+            let _ = conn.execute(stmt, []);
+        }
+        let rows: Vec<(i64, String, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, canvas_json, note_text FROM board_history WHERE canvas_z IS NULL")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+                .map_err(|e| e.to_string())?;
+            let mut v = Vec::new();
+            for r in mapped {
+                v.push(r.map_err(|e| e.to_string())?);
+            }
+            v
+        };
+        for (id, canvas, note) in rows {
+            conn.execute(
+                "UPDATE board_history SET canvas_z=?1, note_z=?2, canvas_len=?3, note_len=?4, \
+                 canvas_json='', note_text='' WHERE id=?5",
+                params![
+                    compress_str(&canvas),
+                    compress_str(&note),
+                    canvas.len() as i64,
+                    note.len() as i64,
+                    id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
         }
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
             .map_err(|e| e.to_string())?;
@@ -674,26 +769,129 @@ impl Db {
     }
 
     fn latest_history(conn: &Connection, board_id: i64) -> Option<(String, String, i64)> {
-        conn.query_row(
-            "SELECT canvas_json, note_text, created_at FROM board_history WHERE board_id=?1 ORDER BY id DESC LIMIT 1",
-            params![board_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .ok()
+        let row = conn
+            .query_row(
+                "SELECT canvas_json, note_text, canvas_z, note_z, created_at FROM board_history \
+                 WHERE board_id=?1 ORDER BY id DESC LIMIT 1",
+                params![board_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<Vec<u8>>>(2)?,
+                        r.get::<_, Option<Vec<u8>>>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .ok()?;
+        let canvas = match &row.2 {
+            Some(z) => decompress_str(z).ok()?,
+            None => row.0.clone(),
+        };
+        let note = match &row.3 {
+            Some(z) => decompress_str(z).ok()?,
+            None => row.1.clone(),
+        };
+        Some((canvas, note, row.4))
     }
 
     fn insert_history(conn: &Connection, board_id: i64, label: &str, canvas: &str, note: &str) -> i64 {
         let _ = conn.execute(
-            "INSERT INTO board_history (board_id, canvas_json, note_text, label) VALUES (?1, ?2, ?3, ?4)",
-            params![board_id, canvas, note, label],
+            "INSERT INTO board_history (board_id, canvas_z, note_z, canvas_len, note_len, label) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                board_id,
+                compress_str(canvas),
+                compress_str(note),
+                canvas.len() as i64,
+                note.len() as i64,
+                label
+            ],
         );
         let id = conn.last_insert_rowid();
-        let _ = conn.execute(
-            "DELETE FROM board_history WHERE board_id=?1 AND id NOT IN \
-             (SELECT id FROM board_history WHERE board_id=?1 ORDER BY id DESC LIMIT ?2)",
-            params![board_id, HISTORY_KEEP_PER_BOARD],
-        );
+        Self::prune_board_history(conn, board_id);
         id
+    }
+
+    /// Enforce both history caps for one board (newest `HISTORY_KEEP_PER_BOARD`
+    /// snapshots and at most `HISTORY_MAX_BYTES_PER_BOARD` stored bytes):
+    /// walks newest-first, always keeps the newest snapshot, deletes the rest
+    /// once either cap would be exceeded. Returns (deleted rows, bytes freed).
+    fn prune_board_history(conn: &Connection, board_id: i64) -> (i64, i64) {
+        let sql = format!(
+            "SELECT id, {} FROM board_history WHERE board_id=?1 ORDER BY id DESC",
+            history_row_bytes_sql()
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else { return (0, 0) };
+        let Ok(mapped) = stmt.query_map(params![board_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        }) else {
+            return (0, 0);
+        };
+        let rows: Vec<(i64, i64)> = mapped.filter_map(|r| r.ok()).collect();
+        drop(stmt);
+        let mut deleted_ids: Vec<i64> = Vec::new();
+        let mut freed: i64 = 0;
+        let mut kept: i64 = 0;
+        let mut total: i64 = 0;
+        for (id, size) in rows {
+            if kept == 0 || (kept < HISTORY_KEEP_PER_BOARD && total + size <= HISTORY_MAX_BYTES_PER_BOARD) {
+                kept += 1;
+                total += size;
+            } else {
+                deleted_ids.push(id);
+                freed += size;
+            }
+        }
+        let mut n: i64 = 0;
+        for id in deleted_ids {
+            if conn.execute("DELETE FROM board_history WHERE id=?1", params![id]).is_ok() {
+                n += 1;
+            }
+        }
+        (n, freed)
+    }
+
+    /// Total stored history across all boards, for Settings (#15).
+    pub fn history_stats(&self) -> Result<HistoryStats, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let sql = format!(
+            "SELECT COUNT(*), COALESCE(SUM({}), 0) FROM board_history",
+            history_row_bytes_sql()
+        );
+        conn.query_row(&sql, [], |r| {
+            Ok(HistoryStats { snapshots: r.get(0)?, total_bytes: r.get(1)? })
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    /// Apply the per-board caps everywhere (Settings "Prune" button). Normally
+    /// a no-op because inserts self-prune; frees rows after cap changes or
+    /// legacy bloat.
+    pub fn prune_history(&self) -> Result<PruneResult, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let boards: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT board_id FROM board_history")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?;
+            let mut v = Vec::new();
+            for r in mapped {
+                v.push(r.map_err(|e| e.to_string())?);
+            }
+            v
+        };
+        let mut deleted = 0;
+        let mut freed = 0;
+        for b in boards {
+            let (n, f) = Self::prune_board_history(&conn, b);
+            deleted += n;
+            freed += f;
+        }
+        Ok(PruneResult { deleted, freed_bytes: freed })
     }
 
     /// Automatic snapshot after autosave (#15): skip when unchanged or when
@@ -732,7 +930,8 @@ impl Db {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, board_id, created_at, label, LENGTH(canvas_json), LENGTH(note_text) \
+                "SELECT id, board_id, created_at, label, \
+                 COALESCE(canvas_len, LENGTH(canvas_json)), COALESCE(note_len, LENGTH(note_text)) \
                  FROM board_history WHERE board_id=?1 ORDER BY id DESC LIMIT 100",
             )
             .map_err(|e| e.to_string())?;
@@ -757,21 +956,34 @@ impl Db {
 
     pub fn get_history(&self, id: i64) -> Result<HistorySnapshot, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.query_row(
-            "SELECT id, board_id, created_at, label, canvas_json, note_text FROM board_history WHERE id=?1",
-            params![id],
-            |r| {
-                Ok(HistorySnapshot {
-                    id: r.get(0)?,
-                    board_id: r.get(1)?,
-                    created_at: r.get(2)?,
-                    label: r.get(3)?,
-                    canvas_json: r.get(4)?,
-                    note_text: r.get(5)?,
-                })
-            },
-        )
-        .map_err(|e| e.to_string())
+        let (hid, board_id, created_at, label, canvas_text, note_text, canvas_z, note_z) = conn
+            .query_row(
+                "SELECT id, board_id, created_at, label, canvas_json, note_text, canvas_z, note_z \
+                 FROM board_history WHERE id=?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<Vec<u8>>>(6)?,
+                        r.get::<_, Option<Vec<u8>>>(7)?,
+                    ))
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let canvas_json = match &canvas_z {
+            Some(z) => decompress_str(z)?,
+            None => canvas_text,
+        };
+        let note_text = match &note_z {
+            Some(z) => decompress_str(z)?,
+            None => note_text,
+        };
+        Ok(HistorySnapshot { id: hid, board_id, created_at, label, canvas_json, note_text })
     }
 
     /// Restore a snapshot. The pre-restore state is itself snapshotted
@@ -1136,6 +1348,176 @@ mod tests {
         assert!(got.contains(&url), "rehydrated: {got}");
     }
 
+    /// Pseudo-random lowercase+digits text: poor zlib ratio (~5 bits/char),
+    /// so byte-cap tests control stored size predictably.
+    fn noise_text(seed: u64, len: usize) -> String {
+        let alphabet: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        let mut state = seed|1;
+        let mut s = String::with_capacity(len);
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            s.push(alphabet[(state as usize) % alphabet.len()] as char);
+        }
+        s
+    }
+
+    #[test]
+    fn history_compressed_restore_and_stats() {
+        let (db, _p) = temp_db("histz");
+        let b = db.create_board("HistZ").unwrap();
+        let big_note = noise_text(42, 200_000);
+        db.save_note(b.id, &big_note).unwrap();
+        db.save_canvas(b.id, "{\"elements\":[1]}").unwrap();
+        let snap_id = db.snapshot_board(b.id, "manual").unwrap();
+        assert!(snap_id > 0);
+        let snap = db.get_history(snap_id).unwrap();
+        assert_eq!(snap.note_text, big_note, "restore payload decompresses exactly");
+        let conn = db.conn.lock().unwrap();
+        let (zlen, tlen): (i64, i64) = conn
+            .query_row(
+                "SELECT LENGTH(canvas_z), LENGTH(note_text) FROM board_history WHERE id=?1",
+                params![snap_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(zlen > 0 && tlen == 0, "stored compressed, plaintext emptied");
+        let note_zlen: i64 = conn
+            .query_row("SELECT LENGTH(note_z) FROM board_history WHERE id=?1", params![snap_id], |r| r.get(0))
+            .unwrap();
+        assert!(note_zlen < (big_note.len() * 3 / 4) as i64, "noise note compresses well below plaintext: {note_zlen}");
+        drop(conn);
+        let stats = db.history_stats().unwrap();
+        assert!(stats.snapshots >= 1 && stats.total_bytes > 0);
+        // list sizes report decompressed lengths for the UI
+        let entries = db.list_history(b.id).unwrap();
+        assert_eq!(entries[0].note_chars, big_note.len() as i64);
+        // restore still works end-to-end (existing behaviour preserved)
+        db.save_note(b.id, "changed").unwrap();
+        db.restore_history(snap_id).unwrap();
+        assert_eq!(db.get_note(b.id).unwrap(), big_note);
+    }
+
+    #[test]
+    fn history_count_cap_keeps_newest_50() {
+        let (db, _p) = temp_db("histcount");
+        let b = db.create_board("HistCount").unwrap();
+        let conn = db.conn.lock().unwrap();
+        for i in 0..55 {
+            Db::insert_history(&conn, b.id, "auto", "{\"elements\":[]}", &format!("note-{i}"));
+        }
+        drop(conn);
+        let entries = db.list_history(b.id).unwrap();
+        assert_eq!(entries.len(), 50);
+        assert_eq!(db.get_history(entries[0].id).unwrap().note_text, "note-54");
+    }
+
+    #[test]
+    fn history_byte_cap_prunes_oldest_and_prune_history_reports() {
+        let (db, _p) = temp_db("histbytes");
+        let b = db.create_board("HistBytes").unwrap();
+        // Each note is ~2 MiB of noise -> ~1.3 MiB compressed; 10 inserts
+        // would be ~13 MiB stored, over the 8 MiB per-board cap.
+        let conn = db.conn.lock().unwrap();
+        let mut ids = Vec::new();
+        for i in 0..10u64 {
+            ids.push(Db::insert_history(&conn, b.id, "auto", "{}", &noise_text(100 + i, 2 * 1024 * 1024)));
+        }
+        drop(conn);
+        let stats = db.history_stats().unwrap();
+        assert!(stats.total_bytes <= HISTORY_MAX_BYTES_PER_BOARD + 2 * 1024 * 1024, "insert-time pruning bounds size: {}", stats.total_bytes);
+        assert!(db.get_history(*ids.last().unwrap()).is_ok(), "newest kept");
+        assert!(db.get_history(ids[0]).is_err(), "oldest pruned");
+        // prune_history on an already-pruned history is a no-op report
+        let res = db.prune_history().unwrap();
+        assert_eq!(res.deleted, 0);
+        // Bypass insert-time pruning with raw rows, then prune explicitly.
+        let conn = db.conn.lock().unwrap();
+        for i in 0..4u64 {
+            conn.execute(
+                "INSERT INTO board_history (board_id, note_z, label) VALUES (?1, ?2, 'raw')",
+                params![b.id, vec![7u8; 1024 * 1024]],
+            )
+            .unwrap();
+            let _ = i;
+        }
+        drop(conn);
+        let res = db.prune_history().unwrap();
+        assert!(res.deleted >= 1 && res.freed_bytes >= 1024 * 1024, "prune freed: {res:?}");
+        let stats2 = db.history_stats().unwrap();
+        assert!(stats2.total_bytes <= HISTORY_MAX_BYTES_PER_BOARD + 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn migrates_v2_plaintext_history_to_v3_compressed() {
+        let path = std::env::temp_dir().join(format!("whiteboard-test-{}-v2hist.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+        let legacy_id;
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE boards (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                    tags TEXT NOT NULL DEFAULT '[]', deleted_at INTEGER
+                );
+                CREATE TABLE canvas_snapshots (
+                    board_id INTEGER PRIMARY KEY, json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                CREATE TABLE notes (
+                    board_id INTEGER PRIMARY KEY, content TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                CREATE VIRTUAL TABLE search_fts USING fts5(
+                    board_id UNINDEXED, board_name, note_text, tokenize='porter'
+                );
+                CREATE TABLE board_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, board_id INTEGER NOT NULL,
+                    canvas_json TEXT NOT NULL DEFAULT '', note_text TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT 'auto',
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                CREATE TABLE images (
+                    hash TEXT PRIMARY KEY, mime TEXT NOT NULL, data BLOB NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                PRAGMA user_version = 2;
+                "#,
+            )
+            .unwrap();
+            conn.execute("INSERT INTO boards (name) VALUES ('LegacyHist')", []).unwrap();
+            legacy_id = conn.last_insert_rowid();
+            conn.execute("INSERT INTO notes (board_id, content) VALUES (?1, 'n')", params![legacy_id]).unwrap();
+            conn.execute(
+                "INSERT INTO board_history (board_id, canvas_json, note_text, label) VALUES (?1, '{\"elements\":[9]}', 'plain note', 'auto')",
+                params![legacy_id],
+            )
+            .unwrap();
+        }
+        let db = Db::new(path.clone()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 3);
+        let (zlen, tlen): (i64, i64) = conn
+            .query_row("SELECT LENGTH(canvas_z), LENGTH(canvas_json) FROM board_history", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert!(zlen > 0 && tlen == 0, "plaintext compressed and emptied");
+        drop(conn);
+        let entries = db.list_history(legacy_id).unwrap();
+        assert_eq!(entries[0].note_chars, 10);
+        let snap = db.get_history(entries[0].id).unwrap();
+        assert_eq!(snap.canvas_json, "{\"elements\":[9]}");
+        assert_eq!(snap.note_text, "plain note");
+        db.delete_board(legacy_id).unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn migrates_v1_db_with_inline_images_to_v2() {
         // Pre-v2 database: canvas + history rows carry inline data URLs,
@@ -1201,7 +1583,7 @@ mod tests {
         let db = Db::new(path.clone()).unwrap();
         let conn = db.conn.lock().unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 2, "user_version stamped to v2");
+        assert_eq!(v, SCHEMA_VERSION, "user_version stamped to current schema");
         let n_images: i64 = conn.query_row("SELECT COUNT(*) FROM images", [], |r| r.get(0)).unwrap();
         assert_eq!(n_images, 1, "legacy image extracted once (canvas + history dedupe)");
         let stored: String = conn

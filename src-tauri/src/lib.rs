@@ -267,6 +267,10 @@ fn get_history(state: tauri::State<'_, SharedDb>, id: i64) -> Result<db::History
 #[tauri::command]
 fn restore_history(state: tauri::State<'_, SharedDb>, id: i64) -> Result<i64, String> { with_db(&state, |d| d.restore_history(id)) }
 #[tauri::command]
+fn history_stats(state: tauri::State<'_, SharedDb>) -> Result<db::HistoryStats, String> { with_db(&state, |d| d.history_stats()) }
+#[tauri::command]
+fn prune_history(state: tauri::State<'_, SharedDb>) -> Result<db::PruneResult, String> { with_db(&state, |d| d.prune_history()) }
+#[tauri::command]
 fn get_canvas(state: tauri::State<'_, SharedDb>, board_id: i64) -> Result<Option<String>, String> { with_db(&state, |d| d.get_canvas(board_id)) }
 #[tauri::command]
 fn save_canvas(state: tauri::State<'_, SharedDb>, board_id: i64, json: String) -> Result<(), String> { with_db(&state, |d| d.save_canvas(board_id, &json)) }
@@ -527,7 +531,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_boards, create_board, rename_board, delete_board,
             trash_board, restore_board, list_trash, set_board_tags, list_note_texts,
-            create_snapshot, list_history, get_history, restore_history,
+            create_snapshot, list_history, get_history, restore_history, history_stats, prune_history,
             get_canvas, save_canvas, get_note, save_note, search,
             db_locked, unlock_database, set_encryption, disable_encryption, restart_llm,
             llm_info, download_model, model_exists, model_info, get_settings, save_settings

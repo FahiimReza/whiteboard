@@ -1,9 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import { api, type ModelInfo, type SaveSettingsResult } from "@/lib/api";
+import { api, type HistoryStats, type ModelInfo, type SaveSettingsResult } from "@/lib/api";
 import { normalizeTheme } from "@/lib/theme";
 import { confirmAsync } from "@/lib/confirm";
 import { useFocusTrap } from "@/lib/useFocusTrap";
 import CreditsModal from "@/components/CreditsModal";
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 export default function SettingsModal({
   open,
@@ -24,6 +30,9 @@ export default function SettingsModal({
   const [newPassphrase, setNewPassphrase] = useState("");
   const [encBusy, setEncBusy] = useState(false);
   const [model, setModel] = useState<ModelInfo | null>(null);
+  const [histStats, setHistStats] = useState<HistoryStats | null>(null);
+  const [pruning, setPruning] = useState(false);
+  const [pruneMsg, setPruneMsg] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [showCredits, setShowCredits] = useState(false);
@@ -56,6 +65,8 @@ export default function SettingsModal({
       })
       .catch((e) => setError(String(e)));
     api.modelInfo().then(setModel).catch(() => setModel(null));
+    setPruneMsg("");
+    api.historyStats().then(setHistStats).catch(() => setHistStats(null));
   }, [open]);
 
   if (!open) return null;
@@ -182,6 +193,43 @@ export default function SettingsModal({
               </button>
             )}
           </div>
+        </fieldset>
+        <fieldset className="border rounded p-2 space-y-1 dark:border-neutral-600">
+          <legend className="text-sm font-bold px-1">Version history</legend>
+          <p className="text-xs text-gray-500 dark:text-gray-400">
+            Snapshots are stored compressed, keeping the newest 50 per board and at most 8 MB per board.
+          </p>
+          <div className="flex items-center gap-2">
+            <span className="text-sm">
+              {histStats
+                ? `${histStats.snapshots} snapshots using ${formatBytes(histStats.total_bytes)}`
+                : "History size unavailable"}
+            </span>
+            <button
+              className="border rounded px-2 py-1 text-sm disabled:opacity-50"
+              disabled={pruning || !histStats || histStats.snapshots === 0}
+              onClick={() => {
+                setPruning(true);
+                setPruneMsg("");
+                setError("");
+                api
+                  .pruneHistory()
+                  .then(async (r) => {
+                    setHistStats(await api.historyStats());
+                    setPruneMsg(
+                      r.deleted > 0
+                        ? `Pruned ${r.deleted} snapshots, freed ${formatBytes(r.freed_bytes)}.`
+                        : "Nothing to prune — history is within limits."
+                    );
+                  })
+                  .catch((e) => setError(String(e)))
+                  .finally(() => setPruning(false));
+              }}
+            >
+              {pruning ? "Pruning…" : "Prune history"}
+            </button>
+          </div>
+          {pruneMsg && <p className="text-xs text-gray-500 dark:text-gray-400">{pruneMsg}</p>}
         </fieldset>
         {error && <div className="text-sm text-red-600 break-words">{error}</div>}
         <div className="flex gap-2">

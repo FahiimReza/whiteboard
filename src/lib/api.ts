@@ -5,6 +5,8 @@ export type SearchHit = { board_id: number; name: string; snippet: string };
 export type NoteText = { board_id: number; name: string; content: string; tags: string[] };
 export type HistoryEntry = { id: number; board_id: number; created_at: number; label: string; canvas_bytes: number; note_chars: number };
 export type HistorySnapshot = { id: number; board_id: number; created_at: number; label: string; canvas_json: string; note_text: string };
+export type HistoryStats = { snapshots: number; total_bytes: number };
+export type PruneResult = { deleted: number; freed_bytes: number };
 export type Settings = {
   ngl: number;
   threads: number;
@@ -31,6 +33,8 @@ export const api = {
   listHistory: (boardId: number) => invoke<HistoryEntry[]>("list_history", { boardId }),
   getHistory: (id: number) => invoke<HistorySnapshot>("get_history", { id }),
   restoreHistory: (id: number) => invoke<number>("restore_history", { id }),
+  historyStats: () => invoke<HistoryStats>("history_stats"),
+  pruneHistory: () => invoke<PruneResult>("prune_history"),
   getCanvas: (boardId: number) => invoke<string | null>("get_canvas", { boardId }),
   saveCanvas: (boardId: number, json: string) => invoke<void>("save_canvas", { boardId, json }),
   getNote: (boardId: number) => invoke<string>("get_note", { boardId }),
