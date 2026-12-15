@@ -5,10 +5,27 @@ fn default_theme() -> String {
     "system".to_string()
 }
 
+fn default_ngl() -> i32 {
+    crate::hardware::choose_ngl()
+}
+
+fn default_threads() -> i32 {
+    0
+}
+
+fn default_ctx() -> i32 {
+    8192
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
+    // Per-field defaults: a partial settings.json keeps its valid fields
+    // instead of failing the whole parse (Phase 0 hardening step 3).
+    #[serde(default = "default_ngl")]
     pub ngl: i32,
+    #[serde(default = "default_threads")]
     pub threads: i32,
+    #[serde(default = "default_ctx")]
     pub ctx: i32,
     /// "light" | "dark" | "system" (#10/#27)
     #[serde(default = "default_theme")]
@@ -117,6 +134,29 @@ mod tests {
         let legacy = load(&dir);
         assert_eq!(legacy.ctx, 2048);
         assert_eq!(legacy.theme, "system");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_settings_keep_valid_fields() {
+        let dir = temp_dir("settings-partial");
+        // Only some fields present: present ones survive, missing ones default.
+        std::fs::write(settings_path(&dir), r#"{"theme":"dark","ctx":4096}"#).unwrap();
+        let s = load(&dir);
+        assert_eq!(s.theme, "dark");
+        assert_eq!(s.ctx, 4096);
+        assert_eq!(s.ngl, crate::hardware::choose_ngl());
+        assert_eq!(s.threads, 0);
+        std::fs::write(settings_path(&dir), r#"{"ngl":7}"#).unwrap();
+        let s = load(&dir);
+        assert_eq!(s.ngl, 7);
+        assert_eq!(s.ctx, 8192);
+        assert_eq!(s.theme, "system");
+        // Empty object parses to defaults rather than failing wholesale.
+        std::fs::write(settings_path(&dir), r#"{}"#).unwrap();
+        let s = load(&dir);
+        assert_eq!(s.ctx, 8192);
+        assert_eq!(s.threads, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
