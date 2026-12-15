@@ -7,6 +7,7 @@ import { useBoardStore } from "@/store/useBoardStore";
 import { api, type BoardLinks, type NoteText, type SearchHit } from "@/lib/api";
 import { clusterElements, generateFlowchart, rewriteNote, summarizeText, type CanvasTextItem } from "@/lib/aiActions";
 import {
+  applyStrokeWidthToElements,
   boundArrowSkeleton,
   frameSkeleton,
   linkBoundElements,
@@ -39,6 +40,7 @@ import {
   Moon,
   PanelRightClose,
   PanelRightOpen,
+  PenLine,
   Pencil,
   Play,
   Plus,
@@ -151,6 +153,10 @@ export default function App() {
   const [presentationOpen, setPresentationOpen] = useState(false);
   const [aiPreview, setAiPreview] = useState<{ proposed: ProposedChange; before: BoardSnapshot } | null>(null);
   const [undoTick, setUndoTick] = useState(0);
+  // Stroke width (finer/extended beyond Excalidraw's built-in 1/2/4):
+  // mirrored from the selection or currentItemStrokeWidth on every change.
+  const [strokeW, setStrokeW] = useState(2);
+  const strokeWRef = useRef(2);
   const [helpOpen, setHelpOpen] = useState(false);
   const [captureOpen, setCaptureOpen] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
@@ -715,7 +721,9 @@ export default function App() {
   const insertSticky = useCallback(() => {
     try {
       const uid = nextUid();
-      insertSkeletons([stickySkeleton(120, 120, "New sticky", `sticky-${uid}`)]);
+      const skel = stickySkeleton(120, 120, "New sticky", `sticky-${uid}`);
+      skel.strokeWidth = strokeWRef.current;
+      insertSkeletons([skel]);
     } catch (e) {
       showError(e);
     }
@@ -724,7 +732,9 @@ export default function App() {
   const insertFrame = useCallback(() => {
     try {
       const uid = nextUid();
-      insertSkeletons([frameSkeleton(100, 100, 800, 600, "Section", `frame-${uid}`)]);
+      const skel = frameSkeleton(100, 100, 800, 600, "Section", `frame-${uid}`);
+      skel.strokeWidth = strokeWRef.current;
+      insertSkeletons([skel]);
     } catch (e) {
       showError(e);
     }
@@ -1092,6 +1102,21 @@ export default function App() {
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
   }, [doUndo, doRedo]);
+
+  const STROKE_WIDTH_OPTIONS = [0.5, 1, 1.5, 2, 3, 4, 6, 8];
+  const onStrokeWidthChange = useCallback((v: number) => {
+    strokeWRef.current = v;
+    setStrokeW(v);
+    const apiObj = apiRef.current;
+    if (!apiObj) return;
+    apiObj.updateScene({ appState: { currentItemStrokeWidth: v } });
+    const selIds = new Set(Object.keys(apiObj.getAppState().selectedElementIds ?? {}));
+    if (selIds.size > 0) {
+      apiObj.updateScene({
+        elements: applyStrokeWidthToElements(apiObj.getSceneElements() as any[], selIds, v),
+      });
+    }
+  }, []);
 
   if (loading) return <div className="p-8">Loading...</div>;
 
@@ -1489,8 +1514,15 @@ export default function App() {
               excalidrawAPI={(apiObj: any) => {
                 apiRef.current = apiObj;
               }}
-              onChange={(elements, _appState, files) => {
+              onChange={(elements, appState, files) => {
                 elementsRef.current = elements as any[];
+                const sel = appState.selectedElementIds ?? {};
+                const firstSel = elements.find((e) => !e.isDeleted && sel[e.id]);
+                const cur = (firstSel?.strokeWidth ?? appState.currentItemStrokeWidth ?? 2) as number;
+                if (cur !== strokeWRef.current) {
+                  strokeWRef.current = cur;
+                  setStrokeW(cur);
+                }
                 scheduleSaveCanvas(elements, files);
               }}
             />
@@ -1547,6 +1579,24 @@ export default function App() {
                 }}
               />
             </label>
+            <div className="flex items-center gap-1 pl-1.5 ml-0.5 border-l border-slate-200/80 dark:border-[#29303C]">
+              <PenLine className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+              <select
+                aria-label="Stroke width"
+                title="Stroke width — applies to the current selection and new shapes"
+                value={strokeW}
+                onChange={(e) => onStrokeWidthChange(parseFloat(e.target.value))}
+                className="rounded-md bg-slate-50 dark:bg-[#181C22] border border-slate-200/70 dark:border-[#262C36] text-xs font-medium text-slate-700 dark:text-slate-200 px-1 py-1.5 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 transition-all cursor-pointer"
+              >
+                {[...(STROKE_WIDTH_OPTIONS.includes(strokeW) ? [] : [strokeW]), ...STROKE_WIDTH_OPTIONS]
+                  .sort((a, b) => a - b)
+                  .map((o) => (
+                    <option key={o} value={o}>
+                      {o}
+                    </option>
+                  ))}
+              </select>
+            </div>
           </div>
         )}
         {saved && <div role="status" className="absolute top-3.5 right-3.5 z-40 bg-emerald-600 text-white text-xs font-medium px-2.5 py-1.5 rounded-lg shadow-xs">Saved</div>}

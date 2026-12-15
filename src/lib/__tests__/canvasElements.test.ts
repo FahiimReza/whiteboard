@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  applyStrokeWidthToElements,
   boundArrowSkeleton,
   linkBoundElements,
   parseCanvas,
@@ -106,5 +107,21 @@ describe("canvas persistence incl. image files (#4)", () => {
     expect(parseCanvas("{nope").elements).toEqual([]);
     expect(parseCanvas(JSON.stringify({ elements: "x" })).elements).toEqual([]);
     expect(parseCanvas(null).elements).toEqual([]);
+  });
+  it("applyStrokeWidthToElements rewrites only selected live elements", () => {
+    const els = [
+      { id: "a", strokeWidth: 2 },
+      { id: "b", strokeWidth: 2 },
+      { id: "c", strokeWidth: 2, isDeleted: true },
+    ];
+    const out = applyStrokeWidthToElements(els, new Set(["a", "c"]), 6);
+    expect(out[0].strokeWidth).toBe(6);
+    expect(out[1].strokeWidth).toBe(2);
+    expect(out[2].strokeWidth).toBe(2);
+    expect(els[0].strokeWidth).toBe(2);
+  });
+  it("applyStrokeWidthToElements returns input untouched when nothing selected", () => {
+    const els = [{ id: "a", strokeWidth: 1.5 }];
+    expect(applyStrokeWidthToElements(els, new Set(), 8)).toBe(els);
   });
 });

@@ -11,6 +11,18 @@ export function sanitizeId(raw: string, fallback: string): string {
   return cleaned || fallback;
 }
 
+/** Copy of `elements` with strokeWidth replaced on the selected (non-deleted) ids. */
+export function applyStrokeWidthToElements(
+  elements: AnyEl[],
+  selectedIds: ReadonlySet<string>,
+  strokeWidth: number,
+): AnyEl[] {
+  if (selectedIds.size === 0) return elements;
+  return elements.map((el) =>
+    selectedIds.has(el.id) && !el.isDeleted ? { ...el, strokeWidth } : el,
+  );
+}
+
 export function stickySkeleton(x: number, y: number, text: string, id: string, backgroundColor = "#fff3bf"): AnyEl {
   return {
     type: "rectangle",
