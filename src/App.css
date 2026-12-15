@@ -76,10 +76,14 @@ body { background: #f6f7f9; color: #0f172a; }
   @apply inline-flex items-center justify-center p-1.5 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-[#1e232b] transition-colors cursor-pointer;
 }
 
-/* Shared modal card — studio settings surface. */
+/* Shared modal card — studio settings surface. Max-height + internal
+   scroll keep tall option lists (Settings) inside the viewport. */
 .wb-modal {
-  @apply bg-white dark:bg-[#181b21] dark:text-slate-100 rounded-2xl border border-slate-200 dark:border-[#2a303b] p-5 w-96 max-w-[92vw] shadow-2xl;
+  @apply bg-white dark:bg-[#181b21] dark:text-slate-100 rounded-2xl border border-slate-200 dark:border-[#2a303b] p-5 w-96 max-w-[92vw] max-h-[calc(100dvh-3rem)] overflow-y-auto shadow-2xl;
 }
+/* Wider variant for option-heavy modals (Settings). Defined after
+   .wb-modal so it wins at equal specificity. */
+.wb-modal-wide { width: min(560px, 92vw); }
 
 /* Dark surfaces for legacy light-only utilities (#10). Specificity of
    `.dark aside` etc. beats single-class bg-white utilities. Palette

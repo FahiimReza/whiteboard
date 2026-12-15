@@ -213,7 +213,7 @@ export default function SettingsModal({
   return (
     <>
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50" onClick={onClose} role="dialog" aria-modal="true" aria-label="Settings">
-      <div ref={trapRef} className="wb-modal space-y-2" onClick={(e) => e.stopPropagation()}>
+      <div ref={trapRef} className="wb-modal wb-modal-wide space-y-2" onClick={(e) => e.stopPropagation()}>
         <div className="font-bold">Settings</div>
         <label className="block">
           GPU layers (ngl, 99 = all){" "}

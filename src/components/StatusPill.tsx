@@ -35,7 +35,7 @@ export default function StatusPill() {
   const dot =
     s.state === "ready" ? "bg-emerald-500" : s.state === "missing-model" ? "bg-blue-500" : s.state === "error" ? "bg-rose-500" : "bg-amber-500";
   return (
-    <div className="fixed bottom-3 right-3 z-40 flex items-center gap-2 max-w-[70vw] px-2.5 py-1.5 rounded-xl bg-white/95 dark:bg-[#161920]/95 backdrop-blur-md border border-slate-200/90 dark:border-[#272d38] shadow-sm text-xs font-medium text-slate-700 dark:text-slate-200" title={s.message ?? undefined}>
+    <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 max-w-[80%] px-2.5 py-1.5 rounded-xl bg-white/95 dark:bg-[#161920]/95 backdrop-blur-md border border-slate-200/90 dark:border-[#272d38] shadow-sm text-xs font-medium text-slate-700 dark:text-slate-200" title={s.message ?? undefined}>
       <span className={`w-2 h-2 rounded-full shrink-0 ${dot}`} aria-hidden="true" />
       <span className="truncate">
         AI: {LABELS[s.state] ?? s.state}

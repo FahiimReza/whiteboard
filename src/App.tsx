@@ -1378,7 +1378,7 @@ export default function App() {
               );
             }
             return (
-              <div className="space-y-1 pr-0.5 pt-1">
+              <div className="flex-1 min-h-0 overflow-y-auto space-y-1 pr-0.5 pt-1">
                 {visible.map((b) => {
                   const isActive = activeId === b.id;
                   return (
@@ -1552,7 +1552,7 @@ export default function App() {
         {saved && <div role="status" className="absolute top-3.5 right-3.5 z-40 bg-emerald-600 text-white text-xs font-medium px-2.5 py-1.5 rounded-lg shadow-xs">Saved</div>}
         {error && (
           <div
-            className="absolute top-3.5 left-1/2 -translate-x-1/2 bg-rose-600 text-white text-xs font-medium px-3.5 py-2 rounded-lg shadow-lg z-50 cursor-pointer max-w-[80%]"
+            className="absolute top-16 left-1/2 -translate-x-1/2 bg-rose-600 text-white text-xs font-medium px-3.5 py-2 rounded-lg shadow-lg z-50 cursor-pointer max-w-[80%]"
             onClick={() => setError("")}
             title="Click to dismiss"
           >

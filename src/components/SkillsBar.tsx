@@ -87,7 +87,7 @@ export function SkillsBar({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-[480px] max-w-[92vw] rounded-2xl border border-slate-200 dark:border-[#2a303b] bg-white dark:bg-[#181b21] dark:text-slate-100 p-5 shadow-2xl">
+      <div className="w-[480px] max-w-[92vw] max-h-[85vh] overflow-y-auto rounded-2xl border border-slate-200 dark:border-[#2a303b] bg-white dark:bg-[#181b21] dark:text-slate-100 p-5 shadow-2xl">
         <div className="mb-3 flex items-center justify-between">
           <h2 className="font-display text-sm font-semibold tracking-tight">AI Skills</h2>
           <button type="button" className="inline-flex items-center justify-center p-1.5 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:text-slate-200 dark:hover:bg-[#232933] transition-colors cursor-pointer" onClick={onClose} aria-label="Close skills">
