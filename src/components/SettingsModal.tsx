@@ -3,6 +3,7 @@ import { api, type ModelInfo, type SaveSettingsResult } from "@/lib/api";
 import { normalizeTheme } from "@/lib/theme";
 import { confirmAsync } from "@/lib/confirm";
 import { useFocusTrap } from "@/lib/useFocusTrap";
+import CreditsModal from "@/components/CreditsModal";
 
 export default function SettingsModal({
   open,
@@ -25,6 +26,7 @@ export default function SettingsModal({
   const [model, setModel] = useState<ModelInfo | null>(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [showCredits, setShowCredits] = useState(false);
   const trapRef = useRef<HTMLDivElement>(null);
   useFocusTrap(trapRef, open);
 
@@ -81,6 +83,7 @@ export default function SettingsModal({
   };
 
   return (
+    <>
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50" onClick={onClose} role="dialog" aria-modal="true" aria-label="Settings">
       <div ref={trapRef} className="wb-modal space-y-2" onClick={(e) => e.stopPropagation()}>
         <div className="font-bold">Settings</div>
@@ -120,7 +123,7 @@ export default function SettingsModal({
         </p>
         {model && (
           <p className="text-xs text-gray-500 dark:text-gray-400 break-all">
-            Model: {model.file} — {model.exists ? "downloaded" : "not downloaded"} ({model.path})
+            Model: {model.file} — {model.exists ? (model.verified ? "downloaded (integrity verified)" : "downloaded — integrity check FAILED") : "not downloaded"} ({model.path})
           </p>
         )}
         <fieldset className="border rounded p-2 space-y-1 dark:border-neutral-600">
@@ -188,8 +191,13 @@ export default function SettingsModal({
           <button className="border rounded px-2 py-1" onClick={onClose} disabled={saving}>
             Close
           </button>
+          <button className="border rounded px-2 py-1" onClick={() => setShowCredits(true)}>
+            Credits &amp; licenses
+          </button>
         </div>
       </div>
     </div>
+    <CreditsModal open={showCredits} onClose={() => setShowCredits(false)} />
+    </>
   );
 }
