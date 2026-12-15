@@ -82,6 +82,15 @@ impl Settings {
     }
 }
 
+/// Normalize a theme setting; unknown values fall back to the default.
+pub fn normalized_theme(theme: &str) -> String {
+    if matches!(theme, "light" | "dark" | "system") {
+        theme.to_string()
+    } else {
+        default_theme()
+    }
+}
+
 pub fn settings_path(dir: &std::path::Path) -> PathBuf {
     dir.join("settings.json")
 }
@@ -169,5 +178,14 @@ mod tests {
         assert_eq!(s.ctx, 8192);
         assert_eq!(s.threads, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalized_theme_values() {
+        assert_eq!(normalized_theme("light"), "light");
+        assert_eq!(normalized_theme("dark"), "dark");
+        assert_eq!(normalized_theme("system"), "system");
+        assert_eq!(normalized_theme("bogus"), "system");
+        assert_eq!(normalized_theme(""), "system");
     }
 }

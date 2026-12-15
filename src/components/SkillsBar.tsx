@@ -6,6 +6,7 @@
  */
 
 import { useEffect } from "react";
+import { Sparkles, X } from "lucide-react";
 import { ALL_MODES, modeLabel, type Mode } from "@/lib/agent/types";
 
 export type SkillOption = { id: string; name: string };
@@ -34,12 +35,13 @@ export function SkillChip({
   return (
     <button
       type="button"
-      className="border rounded px-2 py-1 text-xs hover:bg-gray-100 dark:hover:bg-neutral-700"
+      className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 hover:bg-slate-100 dark:bg-[#181c22] dark:hover:bg-[#21262e] border border-slate-200/70 dark:border-[#262c36] transition-colors cursor-pointer"
       onClick={onClick}
       title="AI skill (Auto = the model picks; General = no skill)"
       aria-label={`Active AI skill: ${label}. Change skill.`}
     >
-      ✨ {label}
+      <Sparkles className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+      {label}
     </button>
   );
 }
@@ -85,11 +87,11 @@ export function SkillsBar({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-[480px] max-w-[92vw] rounded border bg-white p-4 shadow-xl dark:bg-neutral-900">
+      <div className="w-[480px] max-w-[92vw] rounded-2xl border border-slate-200 dark:border-[#2a303b] bg-white dark:bg-[#181b21] dark:text-slate-100 p-5 shadow-2xl">
         <div className="mb-3 flex items-center justify-between">
-          <h2 className="font-semibold">AI Skills</h2>
-          <button type="button" className="rounded p-1 hover:bg-gray-100 dark:hover:bg-neutral-700" onClick={onClose} aria-label="Close skills">
-            ✕
+          <h2 className="font-display text-sm font-semibold tracking-tight">AI Skills</h2>
+          <button type="button" className="inline-flex items-center justify-center p-1.5 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:text-slate-200 dark:hover:bg-[#232933] transition-colors cursor-pointer" onClick={onClose} aria-label="Close skills">
+            <X className="w-4 h-4" />
           </button>
         </div>
 
@@ -108,7 +110,7 @@ export function SkillsBar({
               type="button"
               role="radio"
               aria-checked={mode === m}
-              className={`rounded border px-2 py-1 text-xs ${mode === m ? "bg-blue-600 text-white" : "hover:bg-gray-100 dark:hover:bg-neutral-700"}`}
+              className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${mode === m ? "bg-blue-600 text-white border-blue-600" : "border-slate-200/80 dark:border-[#2b313d] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#232933]"}`}
               onClick={() => onModeChange(m)}
             >
               {modeLabel(m)}
@@ -118,7 +120,7 @@ export function SkillsBar({
 
         <button
           type="button"
-          className="mb-3 w-full rounded border px-2 py-1.5 text-sm hover:bg-gray-100 dark:hover:bg-neutral-700"
+          className="mb-3 w-full rounded-lg border border-slate-200/80 dark:border-[#2b313d] px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#232933] transition-colors cursor-pointer disabled:opacity-50"
           onClick={onContinue}
           disabled={busy}
         >
@@ -128,20 +130,20 @@ export function SkillsBar({
         <form onSubmit={submit} className="flex gap-2">
           <input
             name="skillMessage"
-            className="min-w-0 flex-1 rounded border px-2 py-1.5 dark:bg-neutral-800"
+            className="min-w-0 flex-1 rounded-lg border border-slate-200 dark:border-[#262c36] bg-slate-50 dark:bg-[#111419] px-2.5 py-1.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 transition-all"
             placeholder="e.g. draw a flowchart · solve the rest · quiz me"
             aria-label="Skill request"
             autoFocus
           />
           <button
             type="submit"
-            className="rounded bg-blue-600 px-3 py-1.5 text-sm text-white disabled:opacity-50"
+            className="rounded-lg bg-blue-600 hover:bg-blue-700 px-3 py-1.5 text-sm font-medium text-white shadow-xs transition-all duration-150 active:scale-[0.98] cursor-pointer disabled:opacity-50"
             disabled={busy}
           >
             {busy ? "…" : "Run"}
           </button>
         </form>
-        <p className="mt-2 text-xs opacity-60">
+        <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
           Runs propose a preview — nothing changes until you Accept. Check the VERIFIED / UNVERIFIED badge before accepting.
         </p>
       </div>
@@ -166,7 +168,7 @@ function SkillRadio({
       type="button"
       role="radio"
       aria-checked={active}
-      className={`rounded border px-2 py-1 text-xs ${active ? "bg-blue-600 text-white" : "hover:bg-gray-100 dark:hover:bg-neutral-700"}`}
+      className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${active ? "bg-blue-600 text-white border-blue-600" : "border-slate-200/80 dark:border-[#2b313d] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#232933]"}`}
       onClick={() => onChange(value)}
     >
       {label}

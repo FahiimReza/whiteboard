@@ -32,17 +32,18 @@ export default function StatusPill() {
     }
   };
 
-  const color =
-    s.state === "ready" ? "bg-green-600" : s.state === "missing-model" ? "bg-blue-600" : s.state === "error" ? "bg-red-600" : "bg-yellow-600";
+  const dot =
+    s.state === "ready" ? "bg-emerald-500" : s.state === "missing-model" ? "bg-blue-500" : s.state === "error" ? "bg-rose-500" : "bg-amber-500";
   return (
-    <div className={`fixed bottom-2 right-2 ${color} text-white text-xs px-2 py-1 rounded z-40 flex items-center gap-2 max-w-[70vw]`} title={s.message ?? undefined}>
+    <div className="fixed bottom-3 right-3 z-40 flex items-center gap-2 max-w-[70vw] px-2.5 py-1.5 rounded-xl bg-white/95 dark:bg-[#161920]/95 backdrop-blur-md border border-slate-200/90 dark:border-[#272d38] shadow-sm text-xs font-medium text-slate-700 dark:text-slate-200" title={s.message ?? undefined}>
+      <span className={`w-2 h-2 rounded-full shrink-0 ${dot}`} aria-hidden="true" />
       <span className="truncate">
         AI: {LABELS[s.state] ?? s.state}
         {s.tokens_per_sec ? ` ${s.tokens_per_sec.toFixed(1)} tok/s` : ""}
         {s.message && s.state !== "ready" ? ` — ${s.message}` : ""}
       </span>
       <button
-        className="border border-white/60 rounded px-1.5 py-0.5 shrink-0 disabled:opacity-50"
+        className="inline-flex items-center rounded-md px-1.5 py-0.5 shrink-0 text-slate-600 dark:text-slate-300 border border-slate-200/80 dark:border-[#2b313d] bg-slate-50 dark:bg-[#1c2028] hover:bg-slate-100 dark:hover:bg-[#232933] transition-colors cursor-pointer disabled:opacity-50"
         onClick={() => void restart()}
         disabled={restarting}
         title="Restart the local AI server"

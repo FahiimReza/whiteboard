@@ -69,4 +69,5 @@ export const api = {
   setEncryption: (passphrase: string) => invoke<Settings>("set_encryption", { passphrase }),
   disableEncryption: (passphrase: string) => invoke<Settings>("disable_encryption", { passphrase }),
   saveSettings: (settings: Settings) => invoke<SaveSettingsResult>("save_settings", { settings }),
+  setTheme: (theme: string) => invoke<string>("set_theme", { theme }),
 };

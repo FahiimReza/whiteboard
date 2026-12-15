@@ -77,34 +77,34 @@ export default function ModelDownload() {
   const pct = progress.total > 0 ? Math.min(100, Math.round((progress.downloaded / progress.total) * 100)) : 0;
 
   return (
-    <div className="border rounded p-2 space-y-2 text-sm">
-      <div className="font-bold">Local AI model</div>
+    <div className="rounded-xl border border-slate-200/80 dark:border-[#262C36] bg-slate-50 dark:bg-[#181C22] p-2.5 space-y-2 text-sm">
+      <div className="font-display text-xs font-semibold tracking-tight text-slate-900 dark:text-slate-100">Local AI model</div>
       {state === "missing" && partBytes === 0 && (
-        <p className="text-xs text-gray-600">The active AI model ({modelFile || modelId}) is not downloaded yet. AI actions need it. Other models: Settings → Local AI models.</p>
+        <p className="text-xs text-slate-500 dark:text-slate-400">The active AI model ({modelFile || modelId}) is not downloaded yet. AI actions need it. Other models: Settings → Local AI models.</p>
       )}
       {state === "corrupt" && (
-        <p className="text-xs text-red-600">
+        <p className="text-xs text-rose-600 dark:text-rose-400">
           The downloaded model failed its SHA-256 integrity check, so it won't be started. Re-download replaces it with a clean copy.
         </p>
       )}
       {state === "missing" && partBytes > 0 && (
-        <p className="text-xs text-gray-600">
+        <p className="text-xs text-slate-500 dark:text-slate-400">
           A partial download ({MB(partBytes)}) is saved — Resume continues from there instead of starting over.
         </p>
       )}
       {(state === "downloading" || progress.total > 1) && (
         <div>
-          <div className="h-2 bg-gray-200 rounded overflow-hidden">
-            <div className="h-full bg-black" style={{ width: `${pct}%` }} />
+          <div className="h-2 bg-slate-200 dark:bg-[#262C36] rounded-full overflow-hidden">
+            <div className="h-full bg-blue-600" style={{ width: `${pct}%` }} />
           </div>
-          <div className="text-xs text-gray-600 mt-1">
+          <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
             {MB(progress.downloaded)}{progress.total > 0 ? ` / ${MB(progress.total)} (${pct}%)` : "…"}
           </div>
         </div>
       )}
-      {error && <div className="text-xs text-red-600 break-words">{error}</div>}
+      {error && <div className="text-xs text-rose-600 dark:text-rose-400 break-words">{error}</div>}
       <button
-        className="bg-black text-white rounded px-2 py-1 disabled:opacity-50"
+        className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white shadow-xs transition-all duration-150 active:scale-[0.98] cursor-pointer disabled:opacity-50"
         onClick={download}
         disabled={state === "downloading"}
       >

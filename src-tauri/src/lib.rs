@@ -467,6 +467,24 @@ fn save_settings(app: AppHandle, settings: settings::Settings) -> Result<SaveSet
     Ok(SaveSettingsResult { settings, restart_error })
 }
 
+/// Persist only the theme (sidebar cycle button). Unlike `save_settings`
+/// this never restarts the sidecar, so cycling the theme does not reload
+/// the model. Stored settings are loaded wholesale, so encryption fields
+/// and every other setting are preserved untouched.
+#[tauri::command]
+fn set_theme(app: AppHandle, theme: String) -> Result<String, String> {
+    let dir = resolve_data_dir(&app)?;
+    let mut settings = settings::load(&dir);
+    settings.theme = settings::normalized_theme(&theme);
+    settings::save(&dir, &settings)?;
+    if let Ok(default_dir) = app_data(&app)
+        && default_dir != dir
+    {
+        let _ = settings::save(&default_dir, &settings);
+    }
+    Ok(settings.theme)
+}
+
 #[tauri::command]
 async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
     let spec = model_manager::spec(&id).ok_or_else(|| format!("unknown model id: {id}"))?;
@@ -638,7 +656,7 @@ pub fn run() {
             create_snapshot, list_history, get_history, restore_history, history_stats, prune_history,
             get_canvas, save_canvas, get_note, save_note, search,
             db_locked, unlock_database, set_encryption, disable_encryption, restart_llm,
-            llm_info, download_model, model_exists, model_info, list_models, delete_model, set_active_model, get_settings, save_settings
+            llm_info, download_model, model_exists, model_info, list_models, delete_model, set_active_model, get_settings, save_settings, set_theme
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application");

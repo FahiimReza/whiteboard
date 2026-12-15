@@ -2,29 +2,95 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Bundled demo fonts (latin woff2 in public/fonts/, served offline). */
+@font-face { font-family: 'DM Sans'; font-style: normal; font-weight: 400; font-display: swap; src: url(/fonts/DMSans-400.woff2) format('woff2'); }
+@font-face { font-family: 'DM Sans'; font-style: normal; font-weight: 500; font-display: swap; src: url(/fonts/DMSans-500.woff2) format('woff2'); }
+@font-face { font-family: 'DM Sans'; font-style: normal; font-weight: 600; font-display: swap; src: url(/fonts/DMSans-600.woff2) format('woff2'); }
+@font-face { font-family: 'DM Sans'; font-style: normal; font-weight: 700; font-display: swap; src: url(/fonts/DMSans-700.woff2) format('woff2'); }
+@font-face { font-family: 'DM Sans'; font-style: italic; font-weight: 400; font-display: swap; src: url(/fonts/DMSans-400I.woff2) format('woff2'); }
+@font-face { font-family: 'DM Sans'; font-style: italic; font-weight: 500; font-display: swap; src: url(/fonts/DMSans-500I.woff2) format('woff2'); }
+@font-face { font-family: 'Plus Jakarta Sans'; font-style: normal; font-weight: 500; font-display: swap; src: url(/fonts/PlusJakartaSans-500.woff2) format('woff2'); }
+@font-face { font-family: 'Plus Jakarta Sans'; font-style: normal; font-weight: 600; font-display: swap; src: url(/fonts/PlusJakartaSans-600.woff2) format('woff2'); }
+@font-face { font-family: 'Plus Jakarta Sans'; font-style: normal; font-weight: 700; font-display: swap; src: url(/fonts/PlusJakartaSans-700.woff2) format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 400; font-display: swap; src: url(/fonts/JetBrainsMono-400.woff2) format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 500; font-display: swap; src: url(/fonts/JetBrainsMono-500.woff2) format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 600; font-display: swap; src: url(/fonts/JetBrainsMono-600.woff2) format('woff2'); }
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-sans: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+  html { font-family: var(--font-sans); color-scheme: light; }
+  html.dark { color-scheme: dark; }
+  h1, h2, h3, h4, .font-display { font-family: var(--font-display); }
+  code, pre, .font-mono { font-family: var(--font-mono); }
+}
+
 html, body, #root { height: 100%; margin: 0; }
 
-html.dark body { background: #171717; color: #f5f5f5; }
+html.dark body { background: #0d0f12; color: #f1f5f9; }
+body { background: #f6f7f9; color: #0f172a; }
+.dark body { background: #0d0f12; color: #f1f5f9; }
 
-/* Shared small toolbar button (canvas inserts). */
-.wb-btn {
-  @apply border rounded px-2 py-1 text-xs bg-white shadow-sm;
+::selection { background: rgba(59, 130, 246, 0.2); color: #1d4ed8; }
+.dark ::selection { color: #93c5fd; }
+
+/* Crisp drafting dot grid (matches the studio demo canvas texture). */
+.canvas-dot-grid {
+  background-image: radial-gradient(circle, rgba(100, 116, 139, 0.24) 1px, transparent 1px);
+  background-size: 24px 24px;
 }
-.dark .wb-btn { @apply bg-neutral-800 text-neutral-100 border-neutral-600; }
+.dark .canvas-dot-grid {
+  background-image: radial-gradient(circle, rgba(148, 163, 184, 0.16) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
 
-/* Shared modal card. */
+/* Slim studio scrollbars. */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.35); border-radius: 9999px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.55); }
+.dark ::-webkit-scrollbar-thumb { background: rgba(100, 116, 139, 0.35); }
+.dark ::-webkit-scrollbar-thumb:hover { background: rgba(100, 116, 139, 0.6); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Shared small toolbar button (canvas inserts) — studio secondary button. */
+.wb-btn {
+  @apply inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 hover:bg-slate-100 dark:bg-[#181c22] dark:hover:bg-[#21262e] border border-slate-200/70 dark:border-[#262c36] shadow-xs transition-colors cursor-pointer;
+}
+/* Shared primary button (blue) — studio "New" button. */
+.wb-btn-primary {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white shadow-xs transition-all duration-150 active:scale-[0.98] cursor-pointer;
+}
+/* Shared icon button — studio header/footer actions. */
+.wb-icon-btn {
+  @apply inline-flex items-center justify-center p-1.5 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-[#1e232b] transition-colors cursor-pointer;
+}
+
+/* Shared modal card — studio settings surface. */
 .wb-modal {
-  @apply bg-white dark:bg-neutral-900 dark:text-neutral-100 rounded p-4 w-96 max-w-[92vw] shadow-xl;
+  @apply bg-white dark:bg-[#181b21] dark:text-slate-100 rounded-2xl border border-slate-200 dark:border-[#2a303b] p-5 w-96 max-w-[92vw] shadow-2xl;
 }
 
 /* Dark surfaces for legacy light-only utilities (#10). Specificity of
-   `.dark aside` etc. beats single-class bg-white utilities. */
-.dark aside { background: #1c1c1c; color: #f5f5f5; border-color: #404040; }
+   `.dark aside` etc. beats single-class bg-white utilities. Palette
+   follows the studio demo: panel #14171C, inputs #181C22, hairlines
+   #242933 / #262C36. */
+.dark aside { background: #14171c; color: #f1f5f9; border-color: #242933; }
 .dark input, .dark textarea, .dark select {
-  background: #262626; color: #f5f5f5; border-color: #525252;
+  background: #181c22; color: #f1f5f9; border-color: #262c36;
 }
-.dark button.border { border-color: #525252; }
-.dark .hover\:bg-gray-100:hover { background: #333; }
+.dark button.border { border-color: #262c36; }
+.dark .hover\:bg-gray-100:hover { background: #1e232b; }
 
 /* Markdown preview (#11): tables, code, task lists. */
 .wb-md table { border-collapse: collapse; margin: 0.5em 0; font-size: 0.85em; }

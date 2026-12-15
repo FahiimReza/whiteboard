@@ -32,3 +32,6 @@ src-tauri/binaries/*
 src-tauri/resources/*.dll
 *.gguf
 *.gguf.part
+
+# Uploaded UI demo reference (extracted design spec, not source)
+whiteboard-studio.zip

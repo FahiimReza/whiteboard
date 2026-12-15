@@ -26,6 +26,34 @@ import TemplatesModal from "@/components/TemplatesModal";
 import PresentationMode from "@/components/PresentationMode";
 import AiPreviewModal from "@/components/AiPreviewModal";
 import { SkillsBar, SkillChip } from "@/components/SkillsBar";
+import {
+  Download,
+  Frame,
+  Gauge,
+  History,
+  ImagePlus,
+  Keyboard,
+  LayoutTemplate,
+  MessageSquareText,
+  Monitor,
+  Moon,
+  PanelRightClose,
+  PanelRightOpen,
+  Pencil,
+  Play,
+  Plus,
+  Redo2,
+  Search,
+  Settings as SettingsIcon,
+  StickyNote,
+  Sun,
+  Tag,
+  Trash2,
+  Undo2,
+  Upload,
+  X,
+  Zap,
+} from "lucide-react";
 import ShortcutsHelp from "@/components/ShortcutsHelp";
 import QuickCapture from "@/components/QuickCapture";
 import BacklinksPanel from "@/components/BacklinksPanel";
@@ -1067,185 +1095,383 @@ export default function App() {
 
   if (loading) return <div className="p-8">Loading...</div>;
 
+  const cycleTheme = () => {
+    const order: ThemeSetting[] = ["dark", "light", "system"];
+    const next = order[(order.indexOf(themeSetting) + 1) % order.length];
+    setThemeSetting(next);
+    api.setTheme(next).catch(showError);
+  };
+
   return (
-    <div className="flex h-full w-full bg-white text-neutral-900 dark:bg-neutral-900 dark:text-neutral-100">
-      <aside className="w-56 border-r p-3 flex flex-col gap-2 overflow-y-auto">
-        <div className="font-bold">Boards</div>
-        <button
-          className="bg-black text-white rounded px-2 py-1"
-          onClick={() => create("New Board").catch(showError)}
-        >
-          + New
-        </button>
-        <button className="border rounded px-2 py-1" onClick={() => setTemplatesOpen(true)}>
-          ▦ Template…
-        </button>
-        <div className="flex gap-1">
-          <button className="border rounded px-2 py-1 flex-1" onClick={() => setCaptureOpen(true)} title="Quick capture (Ctrl+Shift+N)">
-            ⚡ Quick capture
-          </button>
-          <button className="border rounded px-2 py-1 flex-1" onClick={() => setAskOpen(true)} title="Ask your notes (FTS retrieval + local LLM, streamed)">
-            💬 Ask notes
-          </button>
-          <button className="border rounded px-2 py-1" onClick={() => setHelpOpen(true)} title="Shortcuts (Ctrl+/)" aria-label="Keyboard shortcuts help">
-            ⌨ ?
-          </button>
-        </div>
-        <div className="flex gap-1">
-          <SkillChip label={skillLabel} onClick={() => setSkillsOpen(true)} />
-          <span className="text-xs opacity-60 self-center">{skillMode === "do" ? "Do it for me" : skillMode}</span>
-        </div>
-        <button
-          className="border rounded px-2 py-1"
-          onClick={() => activeId != null && setPresentationOpen(true)}
-          disabled={activeId == null}
-          title="Step through frames full-screen"
-        >
-          ▶ Present
-        </button>
-        <button
-          className="border rounded px-2 py-1"
-          onClick={() => activeId != null && setHistoryOpen(true)}
-          disabled={activeId == null}
-          title="Version history: automatic snapshots with restore"
-        >
-          🕘 History
-        </button>
-        <div className="flex gap-1" role="group" aria-label="Export board">
-          {(["png", "svg", "pdf"] as const).map((kind) => (
-            <button
-              key={kind}
-              className="border rounded px-2 py-1 flex-1 uppercase"
-              disabled={activeId == null}
-              onClick={() => exportScene(kind).catch(showError)}
-              title={`Export board as ${kind.toUpperCase()}`}
-            >
-              {kind}
-            </button>
-          ))}
-        </div>
-        <div className="flex gap-1" role="group" aria-label="Backup and import">
-          <button className="border rounded px-2 py-1 flex-1" disabled={activeId == null} onClick={() => exportActiveMarkdown().catch(showError)} title="Export this board's note as Markdown">
-            MD
-          </button>
-          <button className="border rounded px-2 py-1 flex-1" onClick={() => exportBackupJson().catch(showError)} title="Full backup as JSON (boards, canvases, notes, tags)">
-            💾 JSON
-          </button>
-          <button className="border rounded px-2 py-1 flex-1" onClick={() => exportBackupZip().catch(showError)} title="Full backup as ZIP (JSON + readable .md notes)">
-            💾 ZIP
-          </button>
-          <label className="border rounded px-2 py-1 flex-1 text-center cursor-pointer" title="Import a backup (.zip/.json) or a Markdown note (.md)">
-            ⬆ Import
-            <input
-              type="file"
-              accept=".zip,.json,.md,.markdown,text/markdown"
-              className="hidden"
-              aria-label="Import backup or markdown file"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                e.target.value = "";
-                if (f) importFile(f).catch(showError);
-              }}
-            />
-          </label>
-        </div>
-        {backupMsg && <div className="text-xs opacity-80" role="status">{backupMsg}</div>}
-        {(() => {
-          const metaTags = new Map(allNotes.map((n) => [n.board_id, [...(n.tags ?? []), ...extractHashtags(n.content)]]));
-          const visible = tagFilter
-            ? boards.filter((b) => (metaTags.get(b.id) ?? b.tags ?? []).some((t) => t.toLowerCase() === tagFilter.toLowerCase()))
-            : boards;
-          return visible.map((b) => (
-            <div key={b.id} className={`flex items-center gap-1 ${activeId === b.id ? "font-bold" : ""}`}>
-              <button className="flex-1 text-left truncate" onClick={() => selectBoard(b.id)}>
-                {b.name}
-                {(b.tags?.length ?? 0) > 0 && <span className="text-[10px] opacity-60 ml-1">#{b.tags!.join(" #")}</span>}
-              </button>
-              <button
-                onClick={() => {
-                  const n = prompt("Rename", b.name);
-                  if (n) rename(b.id, n).catch(showError);
-                }}
-                aria-label={`Rename ${b.name}`}
-              >
-                ✎
-              </button>
-              <button
-                onClick={async () => {
-                  if (await confirmAsync(`Move board "${b.name}" to trash? You can restore it from Trash.`)) remove(b.id).catch(showError);
-                }}
-                aria-label={`Delete ${b.name} (moves to trash)`}
-                title="Move to trash"
-              >
-                ✕
-              </button>
+    <div className="flex h-full w-full bg-[#F6F7F9] text-slate-900 dark:bg-[#0D0F12] dark:text-slate-100">
+      <aside
+        aria-label="Boards navigation"
+        className="w-[280px] shrink-0 border-r border-slate-200 dark:border-[#242933] bg-white dark:bg-[#14171C] flex flex-col select-none overflow-y-auto"
+      >
+        <div className="px-4 pt-3.5 pb-3 border-b border-slate-200/80 dark:border-[#242933] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-7 h-7 rounded-lg bg-slate-900 dark:bg-blue-600 text-white flex items-center justify-center text-xs font-display font-bold tracking-tight shrink-0">
+              W
             </div>
-          ));
-        })()}
-        <div className="flex gap-1 items-center">
-          <input
-            className="border flex-1 px-1 min-w-0"
-            value={tagFilter}
-            onChange={(e) => setTagFilter(e.target.value.replace(/^#/, ""))}
-            placeholder="Filter by tag…"
-            aria-label="Filter boards by tag"
-          />
-          {tagFilter && (
-            <button onClick={() => setTagFilter("")} aria-label="Clear tag filter">
-              ×
-            </button>
-          )}
-        </div>
-        <div className="flex gap-1">
-          <input
-            className="border flex-1 px-1 min-w-0"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && void doSearch()}
-            placeholder="Search boards/notes" aria-label="Search boards and notes"
-          />
-          <button onClick={() => void doSearch()}>Go</button>
-        </div>
-        {hits.length > 0 && (
-          <div className="flex flex-col gap-1" aria-label="Search results">
-            {hits.map((h) => (
-              <button
-                key={h.board_id}
-                className="text-left text-sm hover:bg-gray-100 dark:hover:bg-neutral-700 rounded px-1 py-0.5"
-                onClick={() => {
-                  selectBoard(h.board_id);
-                  setHits([]);
-                  setQuery("");
-                }}
-              >
-                <span className="block truncate">🔍 {h.name}</span>
-                {h.snippet && (
-                  <span className="block text-xs opacity-70 truncate">
-                    {h.snippet.split(/<\/?b>/).map((part, i, arr) =>
-                      arr.length > 1 && i > 0 && i % 2 === 1 ? <mark key={i}>{part}</mark> : <span key={i}>{part}</span>,
-                    )}
-                  </span>
-                )}
-              </button>
-            ))}
+            <div className="min-w-0">
+              <h1 className="font-display text-sm font-semibold tracking-tight text-slate-900 dark:text-slate-100 truncate">
+                Whiteboard
+              </h1>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                {boards.length} {boards.length === 1 ? "board" : "boards"}
+              </p>
+            </div>
           </div>
-        )}
-        <div className="mt-auto flex flex-col gap-2">
           <button
-            className="border rounded px-2 py-1 text-left"
+            type="button"
+            className="wb-icon-btn shrink-0"
+            title={`Theme: ${themeSetting} (click to switch)`}
+            aria-label={`Switch theme, current ${themeSetting}`}
+            onClick={cycleTheme}
+          >
+            {themeSetting === "light" ? (
+              <Sun className="w-4 h-4" />
+            ) : themeSetting === "dark" ? (
+              <Moon className="w-4 h-4" />
+            ) : (
+              <Monitor className="w-4 h-4" />
+            )}
+          </button>
+        </div>
+        <div className="p-3 space-y-2 border-b border-slate-200/80 dark:border-[#242933]">
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              className="wb-btn-primary"
+              onClick={() => create("New Board").catch(showError)}
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>New</span>
+            </button>
+            <button
+              type="button"
+              className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-slate-100 hover:bg-slate-200/80 text-slate-800 dark:bg-[#1C2028] dark:hover:bg-[#242934] dark:text-slate-200 border border-slate-200/80 dark:border-[#2B313D] transition-all duration-150 active:scale-[0.98] whitespace-nowrap cursor-pointer"
+              onClick={() => setTemplatesOpen(true)}
+            >
+              <LayoutTemplate className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+              <span>Template…</span>
+            </button>
+          </div>
+          <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_34px] gap-1.5">
+            <button
+              type="button"
+              className="min-w-0 flex items-center justify-center gap-1 px-2 py-2 rounded-lg text-[11.5px] font-medium text-slate-700 dark:text-slate-300 bg-slate-50 hover:bg-slate-100 dark:bg-[#181C22] dark:hover:bg-[#21262E] border border-slate-200/70 dark:border-[#262C36] transition-colors whitespace-nowrap cursor-pointer"
+              onClick={() => setCaptureOpen(true)}
+              title="Quick capture (Ctrl+Shift+N)"
+            >
+              <Zap className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+              <span className="truncate">Quick capture</span>
+            </button>
+            <button
+              type="button"
+              className="min-w-0 flex items-center justify-center gap-1 px-2 py-2 rounded-lg text-[11.5px] font-medium text-slate-700 dark:text-slate-300 bg-slate-50 hover:bg-slate-100 dark:bg-[#181C22] dark:hover:bg-[#21262E] border border-slate-200/70 dark:border-[#262C36] transition-colors whitespace-nowrap cursor-pointer"
+              onClick={() => setAskOpen(true)}
+              title="Ask your notes (FTS retrieval + local LLM, streamed)"
+            >
+              <MessageSquareText className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+              <span className="truncate">Ask notes</span>
+            </button>
+            <button
+              type="button"
+              className="flex items-center justify-center rounded-lg text-xs font-medium text-slate-600 dark:text-slate-400 bg-slate-50 hover:bg-slate-100 dark:bg-[#181C22] dark:hover:bg-[#21262E] border border-slate-200/70 dark:border-[#262C36] transition-colors cursor-pointer"
+              onClick={() => setHelpOpen(true)}
+              title="Shortcuts (Ctrl+/)"
+              aria-label="Keyboard shortcuts help"
+            >
+              <Keyboard className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="flex gap-1.5 items-center">
+            <SkillChip label={skillLabel} onClick={() => setSkillsOpen(true)} />
+            <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{skillMode === "do" ? "Do it for me" : skillMode}</span>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              className="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1E232C] border border-slate-200/70 dark:border-[#262C36] transition-colors whitespace-nowrap cursor-pointer disabled:opacity-40"
+              onClick={() => activeId != null && setPresentationOpen(true)}
+              disabled={activeId == null}
+              title="Step through frames full-screen"
+            >
+              <Play className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+              <span>Present</span>
+            </button>
+            <button
+              type="button"
+              className="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1E232C] border border-slate-200/70 dark:border-[#262C36] transition-colors whitespace-nowrap cursor-pointer disabled:opacity-40"
+              onClick={() => activeId != null && setHistoryOpen(true)}
+              disabled={activeId == null}
+              title="Version history: automatic snapshots with restore"
+            >
+              <History className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+              <span>History</span>
+            </button>
+          </div>
+          <div className="pt-1">
+            <div className="flex items-center justify-between mb-1.5 px-0.5">
+              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                <Download className="w-3 h-3" />
+                Export &amp; Import
+              </span>
+            </div>
+            <div className="grid grid-cols-4 gap-1" role="group" aria-label="Export board">
+              {(["png", "svg", "pdf"] as const).map((kind) => (
+                <button
+                  key={kind}
+                  type="button"
+                  className="px-2 py-1 rounded-md text-[11px] font-mono font-medium uppercase text-slate-600 dark:text-slate-300 bg-slate-50 hover:bg-slate-200/70 dark:bg-[#181C22] dark:hover:bg-[#232933] border border-slate-200/70 dark:border-[#262C36] transition-colors cursor-pointer disabled:opacity-40"
+                  disabled={activeId == null}
+                  onClick={() => exportScene(kind).catch(showError)}
+                  title={`Export board as ${kind.toUpperCase()}`}
+                >
+                  {kind}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="px-2 py-1 rounded-md text-[11px] font-mono font-medium uppercase text-slate-600 dark:text-slate-300 bg-slate-50 hover:bg-slate-200/70 dark:bg-[#181C22] dark:hover:bg-[#232933] border border-slate-200/70 dark:border-[#262C36] transition-colors cursor-pointer disabled:opacity-40"
+                disabled={activeId == null}
+                onClick={() => exportActiveMarkdown().catch(showError)}
+                title="Export this board's note as Markdown"
+              >
+                md
+              </button>
+              <button
+                type="button"
+                className="px-2 py-1 rounded-md text-[11px] font-mono font-medium uppercase text-slate-600 dark:text-slate-300 bg-slate-50 hover:bg-slate-200/70 dark:bg-[#181C22] dark:hover:bg-[#232933] border border-slate-200/70 dark:border-[#262C36] transition-colors cursor-pointer"
+                onClick={() => exportBackupJson().catch(showError)}
+                title="Full backup as JSON (boards, canvases, notes, tags)"
+              >
+                json
+              </button>
+              <button
+                type="button"
+                className="px-2 py-1 rounded-md text-[11px] font-mono font-medium uppercase text-slate-600 dark:text-slate-300 bg-slate-50 hover:bg-slate-200/70 dark:bg-[#181C22] dark:hover:bg-[#232933] border border-slate-200/70 dark:border-[#262C36] transition-colors cursor-pointer"
+                onClick={() => exportBackupZip().catch(showError)}
+                title="Full backup as ZIP (JSON + readable .md notes)"
+              >
+                zip
+              </button>
+              <label
+                className="col-span-2 flex items-center justify-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-blue-700 dark:text-blue-300 bg-blue-50/70 hover:bg-blue-100/80 dark:bg-blue-950/40 dark:hover:bg-blue-900/50 border border-blue-200/80 dark:border-blue-900/60 transition-colors cursor-pointer whitespace-nowrap"
+                title="Import a backup (.zip/.json) or a Markdown note (.md)"
+              >
+                <Upload className="w-3 h-3" />
+                <span>Import</span>
+                <input
+                  type="file"
+                  accept=".zip,.json,.md,.markdown,text/markdown"
+                  className="hidden"
+                  aria-label="Import backup or markdown file"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = "";
+                    if (f) importFile(f).catch(showError);
+                  }}
+                />
+              </label>
+            </div>
+          </div>
+          {backupMsg && <div className="text-xs text-slate-500 dark:text-slate-400" role="status">{backupMsg}</div>}
+        </div>
+        <div className="flex-1 min-h-0 flex flex-col p-3 gap-2">
+          <div className="space-y-1.5">
+            <div className="relative flex items-center">
+              <Tag className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
+              <input
+                className="w-full pl-8 pr-7 py-1.5 text-xs rounded-lg bg-slate-50 dark:bg-[#181C22] border border-slate-200 dark:border-[#262C36] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 transition-all"
+                value={tagFilter}
+                onChange={(e) => setTagFilter(e.target.value.replace(/^#/, ""))}
+                placeholder="Filter by tag…"
+                aria-label="Filter boards by tag"
+              />
+              {tagFilter && (
+                <button
+                  type="button"
+                  className="absolute right-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                  onClick={() => setTagFilter("")}
+                  aria-label="Clear tag filter"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+            <form
+              className="flex items-center gap-1.5"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void doSearch();
+              }}
+            >
+              <div className="relative flex-1 flex items-center">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
+                <input
+                  className="w-full pl-8 pr-2 py-1.5 text-xs rounded-lg bg-slate-50 dark:bg-[#181C22] border border-slate-200 dark:border-[#262C36] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 transition-all"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Search boards/notes"
+                  aria-label="Search boards and notes"
+                />
+              </div>
+              <button
+                type="submit"
+                className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 hover:bg-slate-200 dark:bg-[#1E232B] dark:hover:bg-[#282F3A] border border-slate-200/80 dark:border-[#2B313D] transition-colors cursor-pointer"
+              >
+                Go
+              </button>
+            </form>
+          </div>
+          {hits.length > 0 && (
+            <div className="flex flex-col gap-1" aria-label="Search results">
+              {hits.map((h) => (
+                <button
+                  key={h.board_id}
+                  type="button"
+                  className="text-left rounded-lg px-2.5 py-1.5 hover:bg-slate-100 dark:hover:bg-[#1A1E26] transition-colors cursor-pointer"
+                  onClick={() => {
+                    selectBoard(h.board_id);
+                    setHits([]);
+                    setQuery("");
+                  }}
+                >
+                  <span className="flex items-center gap-1.5 text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
+                    <Search className="w-3 h-3 text-slate-400 shrink-0" />
+                    {h.name}
+                  </span>
+                  {h.snippet && (
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {h.snippet.split(/<\/?b>/).map((part, i, arr) =>
+                        arr.length > 1 && i > 0 && i % 2 === 1 ? <mark key={i}>{part}</mark> : <span key={i}>{part}</span>,
+                      )}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+          {(() => {
+            const metaTags = new Map(allNotes.map((n) => [n.board_id, [...(n.tags ?? []), ...extractHashtags(n.content)]]));
+            const visible = tagFilter
+              ? boards.filter((b) => (metaTags.get(b.id) ?? b.tags ?? []).some((t) => t.toLowerCase() === tagFilter.toLowerCase()))
+              : boards;
+            if (visible.length === 0) {
+              return (
+                <div className="py-8 px-3 text-center">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {boards.length === 0 ? "No boards yet. Create one to start." : "No boards match your filter."}
+                  </p>
+                  {tagFilter && (
+                    <button
+                      type="button"
+                      className="mt-2 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                      onClick={() => setTagFilter("")}
+                    >
+                      Clear filters
+                    </button>
+                  )}
+                </div>
+              );
+            }
+            return (
+              <div className="space-y-1 pr-0.5 pt-1">
+                {visible.map((b) => {
+                  const isActive = activeId === b.id;
+                  return (
+                    <div
+                      key={b.id}
+                      className={`group relative rounded-lg border transition-all duration-150 ${
+                        isActive
+                          ? "bg-blue-50/70 dark:bg-blue-950/30 border-blue-200 dark:border-blue-800/60"
+                          : "bg-transparent border-transparent hover:bg-slate-100/80 dark:hover:bg-[#1A1E26]"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1 px-2.5 py-2">
+                        <button
+                          type="button"
+                          className="flex-1 min-w-0 text-left cursor-pointer"
+                          onClick={() => selectBoard(b.id)}
+                        >
+                          <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">{b.name}</div>
+                          {(b.tags?.length ?? 0) > 0 && (
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                              #{b.tags!.join(", #")}
+                            </div>
+                          )}
+                        </button>
+                        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+                          <button
+                            type="button"
+                            className="p-1 rounded text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 hover:bg-white/70 dark:hover:bg-[#252B36] transition-colors cursor-pointer"
+                            onClick={() => {
+                              const n = prompt("Rename", b.name);
+                              if (n) rename(b.id, n).catch(showError);
+                            }}
+                            aria-label={`Rename ${b.name}`}
+                            title="Rename board"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            className="p-1 rounded text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-white/70 dark:hover:bg-[#252B36] transition-colors cursor-pointer"
+                            onClick={async () => {
+                              if (await confirmAsync(`Move board "${b.name}" to trash? You can restore it from Trash.`)) remove(b.id).catch(showError);
+                            }}
+                            aria-label={`Delete ${b.name} (moves to trash)`}
+                            title="Move to trash"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })()}
+        </div>
+        <div className="p-2.5 border-t border-slate-200/80 dark:border-[#242933] space-y-1">
+          <button
+            type="button"
+            className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1C2129] transition-colors cursor-pointer"
             onClick={() => {
               void loadTrash().catch(showError);
               setTrashOpen(true);
             }}
           >
-            🗑 Trash{trash.length ? ` (${trash.length})` : ""}
+            <span className="flex items-center gap-2">
+              <Trash2 className="w-3.5 h-3.5 text-slate-400" />
+              <span>Trash</span>
+            </span>
+            {trash.length > 0 && (
+              <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                {trash.length}
+              </span>
+            )}
           </button>
           <ModelDownload />
-          <button className="border rounded px-2 py-1 text-left" onClick={() => setSettingsOpen(true)}>
-            ⚙ Settings
+          <button
+            type="button"
+            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1C2129] transition-colors cursor-pointer"
+            onClick={() => setSettingsOpen(true)}
+          >
+            <SettingsIcon className="w-3.5 h-3.5 text-slate-400" />
+            <span>Settings</span>
           </button>
-          <button className="border rounded px-2 py-1 text-left" onClick={() => setPerfOpen(true)} title="Startup time, memory, 1000-element benchmark">
-            📊 Performance
+          <button
+            type="button"
+            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1C2129] transition-colors cursor-pointer"
+            onClick={() => setPerfOpen(true)}
+            title="Startup time, memory, 1000-element benchmark"
+          >
+            <Gauge className="w-3.5 h-3.5 text-slate-400" />
+            <span>Performance</span>
           </button>
         </div>
       </aside>
@@ -1271,33 +1497,44 @@ export default function App() {
           </CanvasErrorBoundary>
         )}
         {activeId != null && (
-          <div className="absolute top-2 left-2 z-40 flex gap-1" role="toolbar" aria-label="Canvas insert tools">
+          <div
+            className="absolute top-3.5 left-1/2 -translate-x-1/2 z-40 flex items-center gap-1 px-2 py-1.5 rounded-xl bg-white/95 dark:bg-[#161920]/95 backdrop-blur-md border border-slate-200/90 dark:border-[#272D38] shadow-sm max-w-[96%] overflow-x-auto"
+            role="toolbar"
+            aria-label="Canvas insert tools"
+          >
             <button
+              type="button"
               className="wb-btn disabled:opacity-40"
               onClick={() => void doUndo()}
               disabled={!undoStackRef.current.canUndo()}
               title="Undo AI/note change (Ctrl+Z outside canvas)"
               aria-label="Undo"
             >
-              ↩ Undo{undoTick >= 0 && undoStackRef.current.canUndo() ? ` (${undoStackRef.current.undoDepth})` : ""}
+              <Undo2 className="w-3.5 h-3.5" />
+              Undo{undoTick >= 0 && undoStackRef.current.canUndo() ? ` (${undoStackRef.current.undoDepth})` : ""}
             </button>
             <button
+              type="button"
               className="wb-btn disabled:opacity-40"
               onClick={() => void doRedo()}
               disabled={!undoStackRef.current.canRedo()}
               title="Redo (Ctrl+Y outside canvas)"
               aria-label="Redo"
             >
-              ↪ Redo
+              <Redo2 className="w-3.5 h-3.5" />
+              Redo
             </button>
-            <button className="wb-btn" onClick={insertSticky} title="Insert a sticky note">
-              + Sticky
+            <button type="button" className="wb-btn" onClick={insertSticky} title="Insert a sticky note">
+              <StickyNote className="w-3.5 h-3.5" />
+              Sticky
             </button>
-            <button className="wb-btn" onClick={insertFrame} title="Insert a frame/section">
-              + Frame
+            <button type="button" className="wb-btn" onClick={insertFrame} title="Insert a frame/section">
+              <Frame className="w-3.5 h-3.5" />
+              Frame
             </button>
             <label className="wb-btn cursor-pointer" title="Insert an image (also: paste or drag onto canvas)">
-              + Image
+              <ImagePlus className="w-3.5 h-3.5" />
+              Image
               <input
                 type="file"
                 accept="image/*"
@@ -1312,10 +1549,10 @@ export default function App() {
             </label>
           </div>
         )}
-        {saved && <div role="status" className="absolute top-2 right-2 bg-green-600 text-white text-xs px-2 py-1 rounded">Saved</div>}
+        {saved && <div role="status" className="absolute top-3.5 right-3.5 z-40 bg-emerald-600 text-white text-xs font-medium px-2.5 py-1.5 rounded-lg shadow-xs">Saved</div>}
         {error && (
           <div
-            className="absolute top-2 left-1/2 -translate-x-1/2 bg-red-600 text-white text-xs px-3 py-1 rounded z-50 cursor-pointer max-w-[80%]"
+            className="absolute top-3.5 left-1/2 -translate-x-1/2 bg-rose-600 text-white text-xs font-medium px-3.5 py-2 rounded-lg shadow-lg z-50 cursor-pointer max-w-[80%]"
             onClick={() => setError("")}
             title="Click to dismiss"
           >
@@ -1441,15 +1678,26 @@ export default function App() {
           }}
         />
       </main>
-      <aside className={`border-l transition-all ${drawerOpen ? "w-80" : "w-8"} p-2`}>
-        <button onClick={() => setDrawerOpen((o) => !o)} aria-label="Toggle note panel" aria-expanded={drawerOpen}>{drawerOpen ? "›" : "‹"}</button>
-        {drawerOpen && (
-          <div className="flex flex-col h-full gap-2">
-            <div className="flex gap-2" role="group" aria-label="Note view mode">
+      <aside
+        aria-label="Board notes panel"
+        className={`shrink-0 h-full flex flex-col bg-white dark:bg-[#14171C] border-l border-slate-200 dark:border-[#242933] transition-all duration-150 ${drawerOpen ? "w-[356px] max-w-[92vw]" : "w-10"}`}
+      >
+        <div className="px-3.5 py-2.5 border-b border-slate-200/80 dark:border-[#242933] flex items-center justify-between gap-2 shrink-0">
+          {drawerOpen && (
+            <div
+              className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-[#1C2028] border border-slate-200/70 dark:border-[#29303C]"
+              role="group"
+              aria-label="Note view mode"
+            >
               {(["edit", "split", "preview"] as const).map((m) => (
                 <button
                   key={m}
-                  className={`px-2 py-1 rounded capitalize ${noteMode === m ? "bg-black text-white dark:bg-white dark:text-black" : "border"}`}
+                  type="button"
+                  className={`px-3 py-1 text-xs font-medium rounded-md border border-transparent capitalize transition-colors whitespace-nowrap cursor-pointer ${
+                    noteMode === m
+                      ? "bg-white dark:bg-[#282E39] text-slate-900 dark:text-slate-100 shadow-xs border-slate-200/80 dark:border-[#363E4D]"
+                      : "text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  }`}
                   onClick={() => setNoteMode(m)}
                   aria-pressed={noteMode === m}
                 >
@@ -1457,9 +1705,23 @@ export default function App() {
                 </button>
               ))}
             </div>
+          )}
+          <button
+            type="button"
+            className="wb-icon-btn shrink-0"
+            onClick={() => setDrawerOpen((o) => !o)}
+            aria-label="Toggle note panel"
+            aria-expanded={drawerOpen}
+            title={drawerOpen ? "Collapse notes panel" : "Expand notes panel"}
+          >
+            {drawerOpen ? <PanelRightClose className="w-4 h-4" /> : <PanelRightOpen className="w-4 h-4" />}
+          </button>
+        </div>
+        {drawerOpen && (
+          <div className="flex-1 min-h-0 flex flex-col p-3 gap-2 overflow-y-auto">
             {(noteMode === "edit" || noteMode === "split") && (
               <textarea
-                className={`${noteMode === "split" ? "flex-1 min-h-0" : "flex-1"} border p-2 rounded`}
+                className={`${noteMode === "split" ? "flex-1 min-h-0" : "flex-1"} w-full p-3 rounded-lg bg-slate-50 dark:bg-[#111419] border border-slate-200 dark:border-[#2A303B] font-mono text-xs leading-relaxed text-slate-800 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 transition-all resize-none`}
                 value={note}
                 aria-label="Board note (markdown)"
                 placeholder={"# Note\n\n- [ ] task\n\n[[Other board]]"}
@@ -1474,13 +1736,14 @@ export default function App() {
               />
             )}
             {activeId != null && (
-              <div className="text-xs space-y-1">
-                <div className="flex flex-wrap gap-1 items-center" aria-label="Board tags">
-                  <span className="font-bold text-[11px] uppercase tracking-wide opacity-70">Tags</span>
+              <div className="text-xs space-y-2.5 pt-1">
+                <div className="flex flex-wrap gap-1.5 items-center" aria-label="Board tags">
+                  <span className="font-display text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Tags</span>
                   {(boards.find((b) => b.id === activeId)?.tags ?? []).map((t) => (
                     <button
                       key={t}
-                      className="border rounded px-1.5 py-0.5 hover:bg-gray-100 dark:hover:bg-neutral-700"
+                      type="button"
+                      className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-[#1C2028] border border-slate-200/70 dark:border-[#29303C] hover:bg-slate-200/80 dark:hover:bg-[#232933] transition-colors cursor-pointer"
                       title="Click to remove tag"
                       onClick={() => {
                         const cur = boards.find((b) => b.id === activeId)?.tags ?? [];
@@ -1492,7 +1755,7 @@ export default function App() {
                   ))}
                 </div>
                 <form
-                  className="flex gap-1"
+                  className="flex gap-1.5"
                   onSubmit={(e) => {
                     e.preventDefault();
                     const additions = tagDraft.split(",").map((s) => s.trim()).filter(Boolean);
@@ -1504,13 +1767,16 @@ export default function App() {
                   }}
                 >
                   <input
-                    className="border rounded flex-1 px-1 min-w-0"
+                    className="flex-1 min-w-0 px-2.5 py-1.5 text-xs rounded-lg bg-slate-50 dark:bg-[#181C22] border border-slate-200 dark:border-[#262C36] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 transition-all"
                     value={tagDraft}
                     onChange={(e) => setTagDraft(e.target.value)}
                     placeholder="add, tags"
                     aria-label="Add tags (comma separated)"
                   />
-                  <button className="border rounded px-2" type="submit">
+                  <button
+                    className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 hover:bg-slate-200 dark:bg-[#1E232B] dark:hover:bg-[#282F3A] border border-slate-200/80 dark:border-[#2B313D] transition-colors cursor-pointer"
+                    type="submit"
+                  >
                     Add
                   </button>
                 </form>
