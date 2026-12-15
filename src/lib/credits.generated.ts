@@ -3711,6 +3711,12 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "@tauri-apps/plugin-updater",
+    "version": "2.14.1",
+    "license": "MIT OR Apache-2.0",
+    "source": "npm"
+  },
+  {
     "name": "@tybys/wasm-util",
     "version": "0.10.3",
     "license": "MIT",

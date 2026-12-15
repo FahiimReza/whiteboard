@@ -36,6 +36,8 @@ export default function SettingsModal({
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [showCredits, setShowCredits] = useState(false);
+  const [updBusy, setUpdBusy] = useState(false);
+  const [updMsg, setUpdMsg] = useState("");
   const trapRef = useRef<HTMLDivElement>(null);
   useFocusTrap(trapRef, open);
 
@@ -70,6 +72,30 @@ export default function SettingsModal({
   }, [open]);
 
   if (!open) return null;
+
+  // Updater UI is compiled in only when VITE_ENABLE_UPDATER=true at build
+  // time (docs/UPDATER.md); default builds show no update surface.
+  const UPDATER_UI = import.meta.env.VITE_ENABLE_UPDATER === "true";
+  const checkForUpdates = async () => {
+    setUpdBusy(true);
+    setUpdMsg("");
+    setError("");
+    try {
+      const { check } = await import("@tauri-apps/plugin-updater");
+      const update = await check();
+      if (!update) {
+        setUpdMsg("You're up to date.");
+        return;
+      }
+      setUpdMsg(`Updating to ${update.version}…`);
+      await update.downloadAndInstall();
+      setUpdMsg(`Version ${update.version} downloaded and installed — please restart the app.`);
+    } catch (e) {
+      setError(`Update check failed: ${String(e)}`);
+    } finally {
+      setUpdBusy(false);
+    }
+  };
 
   const save = async () => {
     setSaving(true);
@@ -244,7 +270,13 @@ export default function SettingsModal({
           <button className="border rounded px-2 py-1" onClick={() => setShowCredits(true)}>
             Credits &amp; licenses
           </button>
+          {UPDATER_UI && (
+            <button className="border rounded px-2 py-1 disabled:opacity-50" onClick={() => void checkForUpdates()} disabled={updBusy}>
+              {updBusy ? "Checking…" : "Check for updates"}
+            </button>
+          )}
         </div>
+        {updMsg && <div className="text-sm text-gray-500 dark:text-gray-400">{updMsg}</div>}
       </div>
     </div>
     <CreditsModal open={showCredits} onClose={() => setShowCredits(false)} />

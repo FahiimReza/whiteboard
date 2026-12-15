@@ -526,10 +526,15 @@ fn model_info(app: AppHandle) -> Result<ModelInfo, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_fs::init());
+    // Updater plugin is compiled in only with `--features updater`
+    // (docs/UPDATER.md); default builds have no update surface at all.
+    #[cfg(feature = "updater")]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let app = builder
         .setup(|app| {
             let handle = app.handle().clone();
             let dir = resolve_data_dir(&handle)?;

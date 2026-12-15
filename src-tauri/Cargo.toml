@@ -25,6 +25,13 @@ rusqlite = { version = "0.32", features = ["bundled", "serialize"] }
 reqwest = { version = "0.12", features = ["blocking"] }
 getrandom = "0.3"
 sha2 = "0.10"
+# Optional Tauri updater (#31): off by default; enable only when a feed URL
+# and signing key exist (see docs/UPDATER.md).
+tauri-plugin-updater = { version = "2", optional = true }
+
+[features]
+default = []
+updater = ["dep:tauri-plugin-updater"]
 
 [profile.release]
 codegen-units = 1
