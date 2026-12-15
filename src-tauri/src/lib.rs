@@ -452,6 +452,39 @@ fn list_note_texts(state: tauri::State<'_, SharedDb>) -> Result<Vec<db::NoteText
 fn board_links(state: tauri::State<'_, SharedDb>, board_id: i64) -> Result<db::BoardLinks, String> { with_db(&state, |d| d.links_for_board(board_id)) }
 #[tauri::command]
 fn resolve_wikilink(state: tauri::State<'_, SharedDb>, source_id: i64, raw_name: String) -> Result<Option<i64>, String> { with_db(&state, |d| d.resolve_wikilink(source_id, &raw_name)) }
+
+// --- AI chat (v5, Stage 2) ---
+#[tauri::command]
+fn list_conversations(state: tauri::State<'_, SharedDb>, board_id: i64) -> Result<Vec<db::ChatConversation>, String> { with_db(&state, |d| d.list_conversations(board_id)) }
+#[tauri::command]
+fn create_conversation(state: tauri::State<'_, SharedDb>, board_id: i64, title: String, mode: String, skill_id: Option<String>, apply_mode: String) -> Result<db::ChatConversation, String> {
+    with_db(&state, |d| d.create_conversation(board_id, &title, &mode, skill_id.as_deref(), &apply_mode))
+}
+#[tauri::command]
+fn get_messages(state: tauri::State<'_, SharedDb>, conversation_id: i64) -> Result<Vec<db::ChatMessage>, String> { with_db(&state, |d| d.get_messages(conversation_id)) }
+#[tauri::command]
+fn append_message(state: tauri::State<'_, SharedDb>, conversation_id: i64, role: String, content: String, meta_json: Option<String>, badge: Option<String>) -> Result<db::ChatMessage, String> {
+    if !matches!(role.as_str(), "user" | "assistant" | "system" | "tool") {
+        return Err("invalid chat role".into());
+    }
+    with_db(&state, |d| d.append_message(conversation_id, &role, &content, meta_json.as_deref(), badge.as_deref()))
+}
+#[tauri::command]
+fn update_conversation(state: tauri::State<'_, SharedDb>, id: i64, title: String, mode: String, skill_id: Option<String>, apply_mode: String) -> Result<db::ChatConversation, String> {
+    with_db(&state, |d| d.update_conversation(id, &title, &mode, skill_id.as_deref(), &apply_mode))
+}
+#[tauri::command]
+fn set_conversation_summary(state: tauri::State<'_, SharedDb>, id: i64, summary: Option<String>, summary_upto_msg_id: Option<i64>) -> Result<(), String> {
+    with_db(&state, |d| d.set_conversation_summary(id, summary.as_deref(), summary_upto_msg_id))
+}
+#[tauri::command]
+fn update_message_meta(state: tauri::State<'_, SharedDb>, message_id: i64, meta_json: Option<String>, badge: Option<String>) -> Result<db::ChatMessage, String> {
+    with_db(&state, |d| d.update_message_meta(message_id, meta_json.as_deref(), badge.as_deref()))
+}
+#[tauri::command]
+fn clear_conversation_history(state: tauri::State<'_, SharedDb>, id: i64) -> Result<(), String> { with_db(&state, |d| d.clear_conversation_history(id)) }
+#[tauri::command]
+fn delete_conversation(state: tauri::State<'_, SharedDb>, id: i64) -> Result<(), String> { with_db(&state, |d| d.delete_conversation(id)) }
 #[tauri::command]
 fn create_snapshot(state: tauri::State<'_, SharedDb>, board_id: i64, label: String) -> Result<i64, String> { with_db(&state, |d| d.snapshot_board(board_id, &label)) }
 #[tauri::command]
@@ -1400,7 +1433,10 @@ pub fn run() {
             llm_info, download_model, model_exists, model_info, list_models, delete_model, set_active_model, get_settings, save_settings, set_theme,
             rename_model, update_model_settings, get_hardware, recommended_defaults, cancel_download,
             set_hf_token, has_hf_token, clear_hf_token, hf_search, hf_repo_files, hf_download_pack,
-            import_local_model, run_coherence_test
+            import_local_model, run_coherence_test,
+            list_conversations, create_conversation, get_messages, append_message,
+            update_conversation, set_conversation_summary, update_message_meta,
+            clear_conversation_history, delete_conversation
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application");

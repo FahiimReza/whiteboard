@@ -1137,6 +1137,12 @@ export const CREDITS: Credit[] = [
     "source": "cargo"
   },
   {
+    "name": "keyring",
+    "version": "3.6.3",
+    "license": "MIT OR Apache-2.0",
+    "source": "cargo"
+  },
+  {
     "name": "libappindicator",
     "version": "0.10.0",
     "license": "Apache-2.0 OR MIT",
@@ -2547,6 +2553,12 @@ export const CREDITS: Credit[] = [
     "source": "cargo"
   },
   {
+    "name": "windows_aarch64_gnullvm",
+    "version": "0.53.1",
+    "license": "MIT OR Apache-2.0",
+    "source": "cargo"
+  },
+  {
     "name": "windows_aarch64_msvc",
     "version": "0.42.2",
     "license": "MIT OR Apache-2.0",
@@ -2559,6 +2571,12 @@ export const CREDITS: Credit[] = [
     "source": "cargo"
   },
   {
+    "name": "windows_aarch64_msvc",
+    "version": "0.53.1",
+    "license": "MIT OR Apache-2.0",
+    "source": "cargo"
+  },
+  {
     "name": "windows_i686_gnu",
     "version": "0.42.2",
     "license": "MIT OR Apache-2.0",
@@ -2567,6 +2585,12 @@ export const CREDITS: Credit[] = [
   {
     "name": "windows_i686_gnu",
     "version": "0.52.6",
+    "license": "MIT OR Apache-2.0",
+    "source": "cargo"
+  },
+  {
+    "name": "windows_i686_gnu",
+    "version": "0.53.1",
     "license": "MIT OR Apache-2.0",
     "source": "cargo"
   },
@@ -2577,6 +2601,12 @@ export const CREDITS: Credit[] = [
     "source": "cargo"
   },
   {
+    "name": "windows_i686_gnullvm",
+    "version": "0.53.1",
+    "license": "MIT OR Apache-2.0",
+    "source": "cargo"
+  },
+  {
     "name": "windows_i686_msvc",
     "version": "0.42.2",
     "license": "MIT OR Apache-2.0",
@@ -2585,6 +2615,12 @@ export const CREDITS: Credit[] = [
   {
     "name": "windows_i686_msvc",
     "version": "0.52.6",
+    "license": "MIT OR Apache-2.0",
+    "source": "cargo"
+  },
+  {
+    "name": "windows_i686_msvc",
+    "version": "0.53.1",
     "license": "MIT OR Apache-2.0",
     "source": "cargo"
   },
@@ -2601,6 +2637,12 @@ export const CREDITS: Credit[] = [
     "source": "cargo"
   },
   {
+    "name": "windows_x86_64_gnu",
+    "version": "0.53.1",
+    "license": "MIT OR Apache-2.0",
+    "source": "cargo"
+  },
+  {
     "name": "windows_x86_64_gnullvm",
     "version": "0.42.2",
     "license": "MIT OR Apache-2.0",
@@ -2613,6 +2655,12 @@ export const CREDITS: Credit[] = [
     "source": "cargo"
   },
   {
+    "name": "windows_x86_64_gnullvm",
+    "version": "0.53.1",
+    "license": "MIT OR Apache-2.0",
+    "source": "cargo"
+  },
+  {
     "name": "windows_x86_64_msvc",
     "version": "0.42.2",
     "license": "MIT OR Apache-2.0",
@@ -2621,6 +2669,12 @@ export const CREDITS: Credit[] = [
   {
     "name": "windows_x86_64_msvc",
     "version": "0.52.6",
+    "license": "MIT OR Apache-2.0",
+    "source": "cargo"
+  },
+  {
+    "name": "windows_x86_64_msvc",
+    "version": "0.53.1",
     "license": "MIT OR Apache-2.0",
     "source": "cargo"
   },
@@ -2722,6 +2776,12 @@ export const CREDITS: Credit[] = [
   },
   {
     "name": "windows-sys",
+    "version": "0.60.2",
+    "license": "MIT OR Apache-2.0",
+    "source": "cargo"
+  },
+  {
+    "name": "windows-sys",
     "version": "0.61.2",
     "license": "MIT OR Apache-2.0",
     "source": "cargo"
@@ -2735,6 +2795,12 @@ export const CREDITS: Credit[] = [
   {
     "name": "windows-targets",
     "version": "0.52.6",
+    "license": "MIT OR Apache-2.0",
+    "source": "cargo"
+  },
+  {
+    "name": "windows-targets",
+    "version": "0.53.5",
     "license": "MIT OR Apache-2.0",
     "source": "cargo"
   },
@@ -3957,6 +4023,12 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "@types/katex",
+    "version": "0.16.8",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
     "name": "@types/mdast",
     "version": "4.0.4",
     "license": "MIT",
@@ -4275,6 +4347,12 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "complex.js",
+    "version": "2.4.3",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
     "name": "core-js",
     "version": "3.51.0",
     "license": "MIT",
@@ -4575,6 +4653,12 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "decimal.js",
+    "version": "10.6.0",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
     "name": "decode-named-character-reference",
     "version": "1.3.0",
     "license": "MIT",
@@ -4629,6 +4713,12 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "entities",
+    "version": "9.0.0",
+    "license": "BSD-2-Clause",
+    "source": "npm"
+  },
+  {
     "name": "es-module-lexer",
     "version": "2.3.2",
     "license": "MIT",
@@ -4643,6 +4733,12 @@ export const CREDITS: Credit[] = [
   {
     "name": "es6-promise-pool",
     "version": "2.5.0",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
+    "name": "escape-latex",
+    "version": "1.2.0",
     "license": "MIT",
     "source": "npm"
   },
@@ -4803,6 +4899,12 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "fraction.js",
+    "version": "4.3.4",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
     "name": "fractional-indexing",
     "version": "3.2.0",
     "license": "CC0-1.0",
@@ -4863,14 +4965,56 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "hast-util-from-dom",
+    "version": "5.0.1",
+    "license": "ISC",
+    "source": "npm"
+  },
+  {
+    "name": "hast-util-from-html",
+    "version": "2.1.0",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
+    "name": "hast-util-from-html-isomorphic",
+    "version": "2.0.0",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
+    "name": "hast-util-from-parse5",
+    "version": "8.0.4",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
+    "name": "hast-util-parse-selector",
+    "version": "4.0.0",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
     "name": "hast-util-to-jsx-runtime",
     "version": "2.3.7",
     "license": "MIT",
     "source": "npm"
   },
   {
+    "name": "hast-util-to-text",
+    "version": "4.0.5",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
     "name": "hast-util-whitespace",
     "version": "3.0.0",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
+    "name": "hastscript",
+    "version": "9.0.3",
     "license": "MIT",
     "source": "npm"
   },
@@ -5040,6 +5184,12 @@ export const CREDITS: Credit[] = [
     "name": "isexe",
     "version": "2.0.0",
     "license": "ISC",
+    "source": "npm"
+  },
+  {
+    "name": "javascript-natural-sort",
+    "version": "0.7.1",
+    "license": "MIT",
     "source": "npm"
   },
   {
@@ -5235,6 +5385,12 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "lucide-react",
+    "version": "1.92.0",
+    "license": "ISC",
+    "source": "npm"
+  },
+  {
     "name": "magic-string",
     "version": "1.4.5",
     "license": "MIT",
@@ -5250,6 +5406,12 @@ export const CREDITS: Credit[] = [
     "name": "marked",
     "version": "16.4.2",
     "license": "MIT",
+    "source": "npm"
+  },
+  {
+    "name": "mathjs",
+    "version": "12.4.3",
+    "license": "Apache-2.0",
     "source": "npm"
   },
   {
@@ -5297,6 +5459,12 @@ export const CREDITS: Credit[] = [
   {
     "name": "mdast-util-gfm-task-list-item",
     "version": "2.0.1",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
+    "name": "mdast-util-math",
+    "version": "3.0.0",
     "license": "MIT",
     "source": "npm"
   },
@@ -5399,6 +5567,12 @@ export const CREDITS: Credit[] = [
   {
     "name": "micromark-extension-gfm-task-list-item",
     "version": "2.1.0",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
+    "name": "micromark-extension-math",
+    "version": "3.1.0",
     "license": "MIT",
     "source": "npm"
   },
@@ -5643,6 +5817,12 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "parse5",
+    "version": "8.1.1",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
     "name": "path-data-parser",
     "version": "0.1.0",
     "license": "MIT",
@@ -5835,8 +6015,20 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "rehype-katex",
+    "version": "7.0.1",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
     "name": "remark-gfm",
     "version": "4.0.1",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
+    "name": "remark-math",
+    "version": "6.0.0",
     "license": "MIT",
     "source": "npm"
   },
@@ -5915,6 +6107,12 @@ export const CREDITS: Credit[] = [
   {
     "name": "scheduler",
     "version": "0.28.0",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
+    "name": "seedrandom",
+    "version": "3.0.5",
     "license": "MIT",
     "source": "npm"
   },
@@ -6027,6 +6225,12 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "tiny-emitter",
+    "version": "2.1.0",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
     "name": "tinybench",
     "version": "6.2.5",
     "license": "MIT",
@@ -6099,6 +6303,12 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "typed-function",
+    "version": "4.2.2",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
     "name": "typescript",
     "version": "6.0.3",
     "license": "Apache-2.0",
@@ -6124,6 +6334,12 @@ export const CREDITS: Credit[] = [
   },
   {
     "name": "unist-util-position",
+    "version": "5.0.0",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
+    "name": "unist-util-remove-position",
     "version": "5.0.0",
     "license": "MIT",
     "source": "npm"
@@ -6195,6 +6411,12 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "vfile-location",
+    "version": "5.0.4",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
     "name": "vfile-message",
     "version": "4.0.4",
     "license": "MIT",
@@ -6245,6 +6467,12 @@ export const CREDITS: Credit[] = [
   {
     "name": "vscode-uri",
     "version": "3.0.8",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
+    "name": "web-namespaces",
+    "version": "2.0.1",
     "license": "MIT",
     "source": "npm"
   },

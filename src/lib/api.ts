@@ -73,6 +73,27 @@ export type HfSearchHit = { id: string; downloads?: number | null; gated: boolea
 export type HfFile = { name: string; size: number; sha256?: string | null };
 export type HfRepo = { id: string; gated: boolean; license?: string | null; files: HfFile[] };
 export type SaveSettingsResult = { settings: Settings; restart_error: string | null };
+export type ChatConversation = {
+  id: number;
+  board_id: number;
+  title: string;
+  mode: string;
+  skill_id: string | null;
+  apply_mode: string;
+  summary: string | null;
+  summary_upto_msg_id: number | null;
+  created_at: number;
+  updated_at: number;
+};
+export type ChatMessage = {
+  id: number;
+  conversation_id: number;
+  role: string;
+  content: string;
+  meta_json: string | null;
+  badge: string | null;
+  created_at: number;
+};
 
 export const api = {
   listBoards: () => invoke<Board[]>("list_boards"),
@@ -127,4 +148,36 @@ export const api = {
   disableEncryption: (passphrase: string) => invoke<Settings>("disable_encryption", { passphrase }),
   saveSettings: (settings: Settings) => invoke<SaveSettingsResult>("save_settings", { settings }),
   setTheme: (theme: string) => invoke<string>("set_theme", { theme }),
+  listConversations: (boardId: number) => invoke<ChatConversation[]>("list_conversations", { boardId }),
+  createConversation: (args: { boardId: number; title: string; mode: string; skillId: string | null; applyMode: string }) =>
+    invoke<ChatConversation>("create_conversation", {
+      boardId: args.boardId,
+      title: args.title,
+      mode: args.mode,
+      skillId: args.skillId,
+      applyMode: args.applyMode,
+    }),
+  getMessages: (conversationId: number) => invoke<ChatMessage[]>("get_messages", { conversationId }),
+  appendMessage: (args: { conversationId: number; role: string; content: string; metaJson?: string | null; badge?: string | null }) =>
+    invoke<ChatMessage>("append_message", {
+      conversationId: args.conversationId,
+      role: args.role,
+      content: args.content,
+      metaJson: args.metaJson ?? null,
+      badge: args.badge ?? null,
+    }),
+  updateConversation: (args: { id: number; title: string; mode: string; skillId: string | null; applyMode: string }) =>
+    invoke<ChatConversation>("update_conversation", {
+      id: args.id,
+      title: args.title,
+      mode: args.mode,
+      skillId: args.skillId,
+      applyMode: args.applyMode,
+    }),
+  setConversationSummary: (id: number, summary: string | null, summaryUptoMsgId: number | null) =>
+    invoke<void>("set_conversation_summary", { id, summary, summaryUptoMsgId }),
+  updateMessageMeta: (messageId: number, metaJson: string | null, badge: string | null) =>
+    invoke<ChatMessage>("update_message_meta", { messageId, metaJson, badge }),
+  clearConversationHistory: (id: number) => invoke<void>("clear_conversation_history", { id }),
+  deleteConversation: (id: number) => invoke<void>("delete_conversation", { id }),
 };

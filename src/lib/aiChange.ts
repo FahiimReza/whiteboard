@@ -92,3 +92,55 @@ export function summarizeChange(
   }
   return parts.join(" · ") || proposed.summary;
 }
+
+export type ChangeClass = { additive: boolean; reasons: string[] };
+
+/**
+ * Additive-vs-destructive classification (AI Co-Pilot v2 Stage 2): a change
+ * may auto-apply only when it introduces exclusively NEW element ids
+ * (existing elements present and byte-identical) and the note change is
+ * append-only (old text is a prefix of the new text). Any modification,
+ * deletion, relabel, restyle, or note replacement forces Ask-first.
+ * Pure — unit-tested with fixtures.
+ */
+export function classifyChange(before: BoardSnapshot, proposed: ProposedChange): ChangeClass {
+  const reasons: string[] = [];
+  let additive = true;
+  if (proposed.elements) {
+    const beforeById = new Map<string, unknown>();
+    for (const el of before.elements) {
+      const id = (el as { id?: unknown })?.id;
+      if (typeof id === "string") beforeById.set(id, el);
+    }
+    const proposedIds = new Set<string>();
+    for (const el of proposed.elements) {
+      const id = (el as { id?: unknown })?.id;
+      if (typeof id !== "string") continue;
+      proposedIds.add(id);
+      const prev = beforeById.get(id);
+      if (prev !== undefined && JSON.stringify(prev) !== JSON.stringify(el)) {
+        additive = false;
+        reasons.push("modifies existing elements");
+        break;
+      }
+    }
+    if (additive) {
+      for (const id of beforeById.keys()) {
+        if (!proposedIds.has(id)) {
+          additive = false;
+          reasons.push("removes existing elements");
+          break;
+        }
+      }
+    }
+  }
+  if (proposed.note != null && !proposed.note.startsWith(before.note)) {
+    additive = false;
+    reasons.push("replaces the note (not append-only)");
+  }
+  if (!proposed.elements?.length && proposed.note == null) {
+    additive = false;
+    reasons.push("empty change");
+  }
+  return { additive, reasons };
+}

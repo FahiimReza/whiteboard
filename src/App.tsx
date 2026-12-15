@@ -26,6 +26,7 @@ import StatusPill from "@/components/StatusPill";
 import TemplatesModal from "@/components/TemplatesModal";
 import PresentationMode from "@/components/PresentationMode";
 import AiPreviewModal from "@/components/AiPreviewModal";
+import AiChatPanel, { type SkillRunOutcome } from "@/components/AiChatPanel";
 import { SkillsBar, SkillChip } from "@/components/SkillsBar";
 import {
   Download,
@@ -74,10 +75,11 @@ import {
   serializeBackup,
   type Backup,
   type BackupBoard,
+  type BackupChat,
 } from "@/lib/backup";
-import { isHelpChord, isQuickCaptureChord } from "@/lib/shortcuts";
+import { isChatChord, isHelpChord, isQuickCaptureChord } from "@/lib/shortcuts";
 import { darkClassFor, normalizeTheme, resolveTheme, type ResolvedTheme, type ThemeSetting } from "@/lib/theme";
-import { UndoStack, type BoardSnapshot, type ProposedChange } from "@/lib/aiChange";
+import { UndoStack, classifyChange, type BoardSnapshot, type ProposedChange } from "@/lib/aiChange";
 import { fitRect, safeFilename } from "@/lib/exportBoard";
 import { TEMPLATE_LABELS, templateSkeletons, type TemplateId } from "@/lib/canvasElements";
 import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
@@ -91,7 +93,7 @@ import { analyzeContinue, continuePrompt } from "@/lib/agent/continue";
 import { hasAsked, markAsked } from "@/lib/agent/orchestrator";
 import { classifyQuestion } from "@/lib/agent/classify";
 import { loadStoredSkills, mergeStoredSkills } from "@/lib/agent/custom";
-import type { Mode } from "@/lib/agent/types";
+import type { Mode, SkillResult } from "@/lib/agent/types";
 
 /** Native save-dialog export (#1): asks the user where to save (defaulting
  * to the Downloads folder), then writes via the scoped fs plugin. Browser
@@ -145,6 +147,8 @@ export default function App() {
   const [loadedFor, setLoadedFor] = useState<number | null>(null);
   const [note, setNote] = useState("");
   const [drawerOpen, setDrawerOpen] = useState(true);
+  const [drawerTab, setDrawerTab] = useState<"chat" | "notes">("chat");
+  const [chatFocusToken, setChatFocusToken] = useState(0);
   const [noteMode, setNoteMode] = useState<"edit" | "split" | "preview">("split");
   const [saved, setSaved] = useState(false);
   const [query, setQuery] = useState("");
@@ -251,33 +255,50 @@ export default function App() {
     }
   }, []);
 
-  const runSkill = useCallback(
-    async (message: string) => {
-      if (!agent) {
-        setBackupMsg("AI skills are unavailable in this build.");
-        return;
-      }
-      if (activeId == null) {
-        setBackupMsg("Select a board first.");
-        return;
-      }
-      setSkillsOpen(false);
-      setSkillBusy(true);
-      try {
-      const canvasText = elementsRef.current
+  // Live canvas text (untrusted data for prompts), shared by skill runs + chat.
+  const currentCanvasText = useCallback(
+    () =>
+      elementsRef.current
         .filter((el: any) => el.type === "text" && !el.isDeleted)
         .map((el: any) => String(el.text ?? ""))
-        .join("\n");
+        .join("\n"),
+    [],
+  );
+
+  const captureSnapshot = useCallback((): BoardSnapshot => ({
+    elements: JSON.parse(JSON.stringify(elementsRef.current)),
+    files: apiRef.current?.getFiles?.() ?? {},
+    note,
+  }), [note]);
+
+  // Skill changes carry Excalidraw skeletons; convert and APPEND to the
+  // current scene (apply replaces the scene with the full element list).
+  const materializeSkillChange = useCallback((change: ProposedChange): ProposedChange => {
+    if (!change.elements?.length) return change;
+    const els = linkBoundElements(
+      convertToExcalidrawElements(change.elements as any[], { regenerateIds: false }) as any[],
+    );
+    return { ...change, elements: [...elementsRef.current, ...els] };
+  }, []);
+
+  /*
+   * Shared skill execution behind the Skills bar and the chat panel:
+   * route (when Auto) → orchestrator → SkillRunOutcome. Returns null when
+   * skills are unavailable / no board; `general` outcomes carry no change
+   * (the chat panel streams plain chat for those).
+   */
+  const executeSkillRun = useCallback(
+    async (message: string, skillIdArg: string | null, modeArg: Mode): Promise<SkillRunOutcome | null> => {
+      if (!agent || activeId == null) return null;
+      const canvasText = currentCanvasText();
       const context = {
         note,
         canvasText,
         selection: null,
         boardNames: boards.filter((b) => !b.deleted_at).map((b) => b.name),
       };
-      const classification = classifyQuestion(message, context);
-
-      let skillId = activeSkillId;
-      let routeMode = skillMode;
+      let skillId = skillIdArg;
+      let routeMode = modeArg;
       if (skillId === null) {
         const decision = await agent.router.route(
           message,
@@ -293,16 +314,7 @@ export default function App() {
         }
       }
       if (!skillId || skillId === "general") {
-        const caveat =
-          classification.cls === "needs-current-information" || classification.cls === "general-knowledge"
-            ? `${classification.caveat} ${classification.howToVerify}`
-            : "";
-        setBackupMsg(
-          caveat
-            ? caveat
-            : "General mode: use Ctrl+K (AI actions) or Ask notes. Pick a skill for verified work like math, tables, or quizzes.",
-        );
-        return;
+        return { general: true, skillId: "general", skillName: "General", badge: "UNVERIFIED", badgeEvidence: [], repairs: 0 };
       }
       const entry = agent.registry.get(skillId);
       const skill =
@@ -311,10 +323,7 @@ export default function App() {
           : entry
             ? agent.registry.asSkill(entry as any)
             : null;
-      if (!skill) {
-        setBackupMsg(`Unknown skill "${skillId}".`);
-        return;
-      }
+      if (!skill) throw new Error(`Unknown skill "${skillId}".`);
       // Vision: the canvas skill gets a screenshot of the current board so
       // the model can see existing elements (vision models only; llmComplete
       // rejects images on text models with a clear message).
@@ -333,39 +342,72 @@ export default function App() {
         llmImage: (prompt: string, imageDataUrl: string) =>
           llmCompleteText(prompt, undefined, { temperature: 0.4, image: imageDataUrl }),
       };
-      const result = await agent.orchestrator.run(input, { boardId: activeId });
-      const caveat =
-        classification.cls === "needs-current-information" || classification.cls === "general-knowledge"
-          ? `\n${classification.caveat}`
-          : "";
-      const before: BoardSnapshot = {
-        elements: JSON.parse(JSON.stringify(elementsRef.current)),
-        files: apiRef.current?.getFiles?.() ?? {},
-        note,
+      const result: SkillResult = await agent.orchestrator.run(input, { boardId: activeId });
+      return {
+        general: false,
+        skillId: skill.id,
+        skillName: skill.name,
+        badge: result.badge,
+        badgeEvidence: result.badgeEvidence,
+        repairs: result.repairs,
+        message: result.message,
+        change: result.change,
       };
-      if (result.change) {
-        const proposed: ProposedChange = {
-          ...result.change,
-          label: `${skill.name} — ${result.badge}`,
-          summary: `${result.message ?? ""}${caveat}`,
-        };
-        // Canvas skills return Excalidraw skeletons; convert and APPEND to the
-        // existing scene (preview-apply replaces the scene with proposed.elements).
-        if (result.change.elements?.length) {
-          const els = linkBoundElements(
-            convertToExcalidrawElements(result.change.elements as any[], { regenerateIds: false }) as any[],
-          );
-          proposed.elements = [...elementsRef.current, ...els];
-        }
-        setAiPreview({ proposed, before });
-      } else {
-        setBackupMsg(`${result.badge}: ${result.message ?? ""}${caveat}`.trim());
+    },
+    [agent, activeId, note, boards, currentCanvasText, captureCanvasDataUrl],
+  );
+
+  const runSkill = useCallback(
+    async (message: string) => {
+      if (!agent) {
+        setBackupMsg("AI skills are unavailable in this build.");
+        return;
       }
+      if (activeId == null) {
+        setBackupMsg("Select a board first.");
+        return;
+      }
+      setSkillsOpen(false);
+      setSkillBusy(true);
+      try {
+        const context = {
+          note,
+          canvasText: currentCanvasText(),
+          selection: null,
+          boardNames: boards.filter((b) => !b.deleted_at).map((b) => b.name),
+        };
+        const classification = classifyQuestion(message, context);
+        const caveat =
+          classification.cls === "needs-current-information" || classification.cls === "general-knowledge"
+            ? classification.caveat
+            : "";
+        const outcome = await executeSkillRun(message, activeSkillId, skillMode);
+        if (!outcome) return;
+        if (outcome.general) {
+          setBackupMsg(
+            caveat
+              ? `${caveat} ${classification.howToVerify}`
+              : "General mode: use Ctrl+K (AI actions), Ask notes, or the chat panel. Pick a skill for verified work like math, tables, or quizzes.",
+          );
+          return;
+        }
+        if (outcome.change) {
+          const proposed: ProposedChange = {
+            ...materializeSkillChange(outcome.change),
+            label: `${outcome.skillName} — ${outcome.badge}`,
+            summary: `${outcome.message ?? ""}${caveat ? `\n${caveat}` : ""}`,
+          };
+          setAiPreview({ proposed, before: captureSnapshot() });
+        } else {
+          setBackupMsg(`${outcome.badge}: ${outcome.message ?? ""}${caveat ? `\n${caveat}` : ""}`.trim());
+        }
+      } catch (e) {
+        showError(e);
       } finally {
         setSkillBusy(false);
       }
     },
-    [agent, activeId, activeSkillId, skillMode, note, boards, captureCanvasDataUrl],
+    [agent, activeId, activeSkillId, skillMode, note, boards, currentCanvasText, executeSkillRun, materializeSkillChange, captureSnapshot, showError],
   );
 
   const runContinue = useCallback(async () => {
@@ -845,7 +887,26 @@ export default function App() {
         note: await api.getNote(b.id),
       });
     }
-    return buildBackup(out, new Date().toISOString(), loadStoredSkills());
+    const chats: BackupChat[] = [];
+    for (const b of boards) {
+      const convs = await api.listConversations(b.id).catch(() => []);
+      for (const c of convs) {
+        const msgs = await api.getMessages(c.id).catch(() => []);
+        chats.push({
+          board_name: b.name,
+          conversation: {
+            title: c.title,
+            mode: c.mode,
+            skill_id: c.skill_id,
+            apply_mode: c.apply_mode,
+            summary: c.summary,
+            summary_upto_msg_id: c.summary_upto_msg_id,
+          },
+          messages: msgs.map((m) => ({ role: m.role, content: m.content, meta_json: m.meta_json, badge: m.badge })),
+        });
+      }
+    }
+    return buildBackup(out, new Date().toISOString(), loadStoredSkills(), chats);
   }, [boards, flushPending]);
 
   const exportBackupJson = useCallback(async () => {
@@ -879,13 +940,44 @@ export default function App() {
   const applyBackup = useCallback(
     async (backup: Backup) => {
       await flushPending();
+      const idByName = new Map<string, number>();
       for (const board of backup.boards) {
         const created = await api.createBoard(board.name);
+        if (!idByName.has(board.name)) idByName.set(board.name, created.id);
         if (board.tags.length) await api.setBoardTags(created.id, board.tags);
         if (board.canvas) {
           await api.saveCanvas(created.id, serializeCanvas(board.canvas.elements, board.canvas.files));
         }
         if (board.note) await api.saveNote(created.id, board.note);
+      }
+      // v2 chats: recreate conversations on the imported board copies,
+      // matched by board name; summary_upto remaps to the last new message.
+      let chatCount = 0;
+      for (const chat of backup.chats ?? []) {
+        const bid = idByName.get(chat.board_name);
+        if (bid == null) continue;
+        const conv = await api.createConversation({
+          boardId: bid,
+          title: chat.conversation.title,
+          mode: chat.conversation.mode,
+          skillId: chat.conversation.skill_id ?? null,
+          applyMode: chat.conversation.apply_mode,
+        });
+        let lastId: number | null = null;
+        for (const m of chat.messages) {
+          const added = await api.appendMessage({
+            conversationId: conv.id,
+            role: m.role,
+            content: m.content,
+            metaJson: m.meta_json ?? null,
+            badge: m.badge ?? null,
+          });
+          lastId = added.id;
+        }
+        if (chat.conversation.summary && lastId != null) {
+          await api.setConversationSummary(conv.id, chat.conversation.summary, lastId);
+        }
+        chatCount += 1;
       }
       const skillCount = backup.skills?.length ?? 0;
       if (skillCount) {
@@ -894,7 +986,7 @@ export default function App() {
       }
       await load();
       await refreshNotesMeta();
-      setBackupMsg(`Imported ${backup.boards.length} board(s)${skillCount ? ` and ${skillCount} custom skill(s)` : ""}.`);
+      setBackupMsg(`Imported ${backup.boards.length} board(s)${skillCount ? ` and ${skillCount} custom skill(s)` : ""}${chatCount ? ` and ${chatCount} chat(s)` : ""}.`);
     },
     [flushPending, load, refreshNotesMeta],
   );
@@ -1025,12 +1117,6 @@ export default function App() {
     };
   };
 
-  const captureSnapshot = useCallback((): BoardSnapshot => ({
-    elements: JSON.parse(JSON.stringify(elementsRef.current)),
-    files: apiRef.current?.getFiles?.() ?? {},
-    note,
-  }), [note]);
-
   const restoreSnapshot = useCallback(
     async (snap: BoardSnapshot) => {
       const apiObj = apiRef.current;
@@ -1050,37 +1136,93 @@ export default function App() {
     [flushPending],
   );
 
+  // One atomic, undoable apply shared by the preview modal and the chat
+  // panel (AI Co-Pilot v2 Stage 2): snapshot first (one UndoStack push per
+  // AI turn), then apply canvas and/or note halves together.
+  const applyProposedChange = useCallback(
+    async (proposed: ProposedChange, before: BoardSnapshot) => {
+      undoStackRef.current.push(before);
+      setUndoTick((t) => t + 1);
+      try {
+        if (proposed.elements) {
+          apiRef.current?.updateScene({ elements: proposed.elements as any });
+          elementsRef.current = proposed.elements as any[];
+          apiRef.current?.scrollToContent();
+        }
+        if (proposed.note != null) {
+          setDrawerOpen(true);
+          await saveNoteNow(proposed.note);
+        }
+        if (proposed.elements) {
+          const boardId = activeIdRef.current;
+          if (boardId != null) {
+            pendingCanvas.current = {
+              boardId,
+              json: serializeCanvas(proposed.elements, apiRef.current?.getFiles?.() ?? {}),
+            };
+            await flushPending();
+          }
+        }
+      } catch (e) {
+        showError(e);
+      }
+    },
+    [flushPending, saveNoteNow, showError],
+  );
+
   const applyAiPreview = useCallback(async () => {
     if (!aiPreview) return;
     const { proposed, before } = aiPreview;
     setAiPreview(null);
-    // One atomic, undoable step (#21/#8): snapshot first, then apply both halves.
-    undoStackRef.current.push(before);
-    setUndoTick((t) => t + 1);
+    setDrawerTab("notes");
+    await applyProposedChange(proposed, before);
+  }, [aiPreview, applyProposedChange]);
+
+  // Chat panel surface: classify a raw skill change against the live scene
+  // (additive ⇒ auto-appliable), and apply it atomically when accepted.
+  const classifyChatChange = useCallback(
+    (change: ProposedChange) => classifyChange(captureSnapshot(), materializeSkillChange(change)),
+    [captureSnapshot, materializeSkillChange],
+  );
+
+  const applyChatChange = useCallback(
+    async (change: ProposedChange) => {
+      await applyProposedChange(materializeSkillChange(change), captureSnapshot());
+    },
+    [applyProposedChange, materializeSkillChange, captureSnapshot],
+  );
+
+  const getCanvasItems = useCallback(
+    () =>
+      elementsRef.current
+        .filter((el: any) => !el.isDeleted)
+        .map((el: any) => ({
+          id: String(el.id),
+          kind: el.type === "frame" ? "frame" : "element",
+          label: el.type === "text" ? String(el.text ?? "").slice(0, 60) : el.type === "frame" ? String(el.name ?? "Frame") : `${el.type} element`,
+        })),
+    [],
+  );
+
+  const getSelectionText = useCallback((): string | null => {
+    const apiObj = apiRef.current;
+    if (!apiObj) return null;
     try {
-      if (proposed.elements) {
-        apiRef.current?.updateScene({ elements: proposed.elements as any });
-        elementsRef.current = proposed.elements as any[];
-        apiRef.current?.scrollToContent();
-      }
-      if (proposed.note != null) {
-        setDrawerOpen(true);
-        await saveNoteNow(proposed.note);
-      }
-      if (proposed.elements) {
-        const boardId = activeIdRef.current;
-        if (boardId != null) {
-          pendingCanvas.current = {
-            boardId,
-            json: serializeCanvas(proposed.elements, apiRef.current?.getFiles?.() ?? {}),
-          };
-          await flushPending();
-        }
-      }
-    } catch (e) {
-      showError(e);
+      const sel = new Set(Object.keys(apiObj.getAppState().selectedElementIds ?? {}));
+      if (!sel.size) return null;
+      const texts = elementsRef.current
+        .filter((el: any) => sel.has(el.id) && el.type === "text" && !el.isDeleted)
+        .map((el: any) => String(el.text ?? ""));
+      return texts.length ? texts.join("\n") : null;
+    } catch {
+      return null;
     }
-  }, [aiPreview, flushPending, saveNoteNow, showError]);
+  }, []);
+
+  const getChatContext = useCallback(
+    () => ({ note, canvasText: currentCanvasText(), selectionText: getSelectionText() }),
+    [note, currentCanvasText, getSelectionText],
+  );
 
   const doUndo = useCallback(async () => {
     const prev = undoStackRef.current.undo(captureSnapshot());
@@ -1115,6 +1257,19 @@ export default function App() {
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
   }, [doUndo, doRedo]);
+
+  // Ctrl+L: open the chat panel and focus its composer (Stage 2).
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if (!isChatChord(e)) return;
+      e.preventDefault();
+      setDrawerOpen(true);
+      setDrawerTab("chat");
+      setChatFocusToken((t) => t + 1);
+    };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, []);
 
   const STROKE_WIDTH_OPTIONS = [0.5, 1, 1.5, 2, 3, 4, 6, 8];
   const onStrokeWidthChange = useCallback((v: number) => {
@@ -1742,45 +1897,85 @@ export default function App() {
         />
       </main>
       <aside
-        aria-label="Board notes panel"
+        aria-label="Board side panel"
         className={`shrink-0 h-full flex flex-col bg-white dark:bg-[#14171C] border-l border-slate-200 dark:border-[#242933] transition-all duration-150 ${drawerOpen ? "w-[356px] max-w-[92vw]" : "w-10"}`}
       >
         <div className="px-3.5 py-2.5 border-b border-slate-200/80 dark:border-[#242933] flex items-center justify-between gap-2 shrink-0">
           {drawerOpen && (
-            <div
-              className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-[#1C2028] border border-slate-200/70 dark:border-[#29303C]"
-              role="group"
-              aria-label="Note view mode"
-            >
-              {(["edit", "split", "preview"] as const).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  className={`px-3 py-1 text-xs font-medium rounded-md border border-transparent capitalize transition-colors whitespace-nowrap cursor-pointer ${
-                    noteMode === m
-                      ? "bg-white dark:bg-[#282E39] text-slate-900 dark:text-slate-100 shadow-xs border-slate-200/80 dark:border-[#363E4D]"
-                      : "text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                  }`}
-                  onClick={() => setNoteMode(m)}
-                  aria-pressed={noteMode === m}
+            <div className="flex items-center gap-2 min-w-0">
+              <div
+                className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-[#1C2028] border border-slate-200/70 dark:border-[#29303C]"
+                role="group"
+                aria-label="Side panel tab"
+              >
+                {(["chat", "notes"] as const).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    className={`px-3 py-1 text-xs font-medium rounded-md border border-transparent capitalize transition-colors whitespace-nowrap cursor-pointer ${
+                      drawerTab === t
+                        ? "bg-white dark:bg-[#282E39] text-slate-900 dark:text-slate-100 shadow-xs border-slate-200/80 dark:border-[#363E4D]"
+                        : "text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                    }`}
+                    onClick={() => setDrawerTab(t)}
+                    aria-pressed={drawerTab === t}
+                  >
+                    {t}
+                  </button>
+                ))}
+              </div>
+              {drawerTab === "notes" && (
+                <div
+                  className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-[#1C2028] border border-slate-200/70 dark:border-[#29303C]"
+                  role="group"
+                  aria-label="Note view mode"
                 >
-                  {m}
-                </button>
-              ))}
+                  {(["edit", "split", "preview"] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      className={`px-3 py-1 text-xs font-medium rounded-md border border-transparent capitalize transition-colors whitespace-nowrap cursor-pointer ${
+                        noteMode === m
+                          ? "bg-white dark:bg-[#282E39] text-slate-900 dark:text-slate-100 shadow-xs border-slate-200/80 dark:border-[#363E4D]"
+                          : "text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                      }`}
+                      onClick={() => setNoteMode(m)}
+                      aria-pressed={noteMode === m}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
           <button
             type="button"
             className="wb-icon-btn shrink-0"
             onClick={() => setDrawerOpen((o) => !o)}
-            aria-label="Toggle note panel"
+            aria-label="Toggle side panel"
             aria-expanded={drawerOpen}
-            title={drawerOpen ? "Collapse notes panel" : "Expand notes panel"}
+            title={drawerOpen ? "Collapse side panel" : "Expand side panel"}
           >
             {drawerOpen ? <PanelRightClose className="w-4 h-4" /> : <PanelRightOpen className="w-4 h-4" />}
           </button>
         </div>
-        {drawerOpen && (
+        {drawerOpen && drawerTab === "chat" && (
+          <AiChatPanel
+            boardId={activeId}
+            boardNames={boards.filter((b) => !b.deleted_at).map((b) => b.name)}
+            getContext={getChatContext}
+            getCanvasItems={getCanvasItems}
+            skillOptions={skillOptions}
+            runSkill={executeSkillRun}
+            classifyChange={classifyChatChange}
+            applyChange={applyChatChange}
+            undoLastAi={() => void doUndo()}
+            canUndoAi={undoStackRef.current.canUndo()}
+            focusToken={chatFocusToken}
+          />
+        )}
+        {drawerOpen && drawerTab === "notes" && (
           <div className="flex-1 min-h-0 flex flex-col p-3 gap-2 overflow-y-auto">
             {(noteMode === "edit" || noteMode === "split") && (
               <textarea

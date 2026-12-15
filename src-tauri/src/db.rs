@@ -88,6 +88,35 @@ pub struct BoardLinks {
     pub incoming: Vec<LinkedFrom>,
 }
 
+/// A board's AI chat conversation (v5; AI Co-Pilot v2 Stage 2).
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ChatConversation {
+    pub id: i64,
+    pub board_id: i64,
+    pub title: String,
+    pub mode: String,
+    pub skill_id: Option<String>,
+    pub apply_mode: String,
+    pub summary: Option<String>,
+    pub summary_upto_msg_id: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One message in a chat conversation (v5). `meta_json` carries structured
+/// extras (attachments, @-refs, proposal ids, tool activity) as JSON text;
+/// `badge` is VERIFIED / UNVERIFIED / FAILED-AND-REPAIRED when present.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ChatMessage {
+    pub id: i64,
+    pub conversation_id: i64,
+    pub role: String,
+    pub content: String,
+    pub meta_json: Option<String>,
+    pub badge: Option<String>,
+    pub created_at: i64,
+}
+
 pub const HISTORY_KEEP_PER_BOARD: i64 = 50;
 pub const HISTORY_AUTO_THROTTLE_SECS: i64 = 60;
 /// Per-board ceiling on stored (compressed) history bytes (#15 size cap):
@@ -105,7 +134,38 @@ pub const HISTORY_MAX_BYTES_PER_BOARD: i64 = 8 * 1024 * 1024;
 ///
 /// v4: `board_links` — wikilink targets stored by stable board ID alongside
 /// the raw `[[Name]]` text, so renames preserve links; refreshed on save.
-pub const SCHEMA_VERSION: i64 = 4;
+/// v5 (AI Co-Pilot v2 Stage 2): `chat_conversations` + `chat_messages` for
+/// the live chat panel. FK CASCADE ties chats to boards (permanent delete
+/// removes them; soft-delete/trash keeps them). Chat is not snapshot
+/// content — history snapshots stay canvas+note only.
+pub const SCHEMA_VERSION: i64 = 5;
+
+fn conv_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatConversation> {
+    Ok(ChatConversation {
+        id: row.get(0)?,
+        board_id: row.get(1)?,
+        title: row.get(2)?,
+        mode: row.get(3)?,
+        skill_id: row.get(4)?,
+        apply_mode: row.get(5)?,
+        summary: row.get(6)?,
+        summary_upto_msg_id: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
+
+fn msg_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
+    Ok(ChatMessage {
+        id: row.get(0)?,
+        conversation_id: row.get(1)?,
+        role: row.get(2)?,
+        content: row.get(3)?,
+        meta_json: row.get(4)?,
+        badge: row.get(5)?,
+        created_at: row.get(6)?,
+    })
+}
 
 fn parse_tags(raw: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
@@ -489,6 +549,9 @@ impl Db {
         if version < 4 {
             self.migrate_to_v4(&conn)?;
         }
+        if version < 5 {
+            self.migrate_to_v5(&conn)?;
+        }
         // ensure at least one board (FTS row comes from the boards trigger)
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM boards", [], |r| r.get(0))
@@ -735,6 +798,250 @@ impl Db {
         }
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
             .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// v4 -> v5: chat tables for the AI Co-Pilot v2 live chat panel.
+    /// Purely additive; existing boards/notes/history untouched.
+    fn migrate_to_v5(&self, conn: &Connection) -> Result<(), String> {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS chat_conversations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+                title TEXT NOT NULL DEFAULT 'New chat',
+                mode TEXT NOT NULL DEFAULT 'do',
+                skill_id TEXT,
+                apply_mode TEXT NOT NULL DEFAULT 'ask',
+                summary TEXT,
+                summary_upto_msg_id INTEGER,
+                created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_conv_board ON chat_conversations(board_id, updated_at);
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id INTEGER NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                meta_json TEXT,
+                badge TEXT,
+                created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_msg_conv ON chat_messages(conversation_id, id);
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_conversations(&self, board_id: i64) -> Result<Vec<ChatConversation>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, board_id, title, mode, skill_id, apply_mode, summary, \
+                 summary_upto_msg_id, created_at, updated_at FROM chat_conversations \
+                 WHERE board_id = ?1 ORDER BY updated_at DESC, id DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![board_id], conv_from_row)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_conversation(
+        &self,
+        board_id: i64,
+        title: &str,
+        mode: &str,
+        skill_id: Option<&str>,
+        apply_mode: &str,
+    ) -> Result<ChatConversation, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO chat_conversations (board_id, title, mode, skill_id, apply_mode) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![board_id, title, mode, skill_id, apply_mode],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = conn.last_insert_rowid();
+        drop(conn);
+        self.get_conversation(id)
+    }
+
+    fn get_conversation(&self, id: i64) -> Result<ChatConversation, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, board_id, title, mode, skill_id, apply_mode, summary, \
+             summary_upto_msg_id, created_at, updated_at FROM chat_conversations WHERE id = ?1",
+            params![id],
+            conv_from_row,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn get_messages(&self, conversation_id: i64) -> Result<Vec<ChatMessage>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, conversation_id, role, content, meta_json, badge, created_at \
+                 FROM chat_messages WHERE conversation_id = ?1 ORDER BY id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![conversation_id], msg_from_row)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn append_message(
+        &self,
+        conversation_id: i64,
+        role: &str,
+        content: &str,
+        meta_json: Option<&str>,
+        badge: Option<&str>,
+    ) -> Result<ChatMessage, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO chat_messages (conversation_id, role, content, meta_json, badge) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![conversation_id, role, content, meta_json, badge],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE chat_conversations SET updated_at = strftime('%s','now') WHERE id = ?1",
+            params![conversation_id],
+        )
+        .map_err(|e| e.to_string())?;
+        // Auto-title an untitled conversation from its first user message.
+        if role == "user" {
+            let title: Option<String> = conn
+                .query_row(
+                    "SELECT title FROM chat_conversations WHERE id = ?1",
+                    params![conversation_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            let msg_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM chat_messages WHERE conversation_id = ?1 AND role = 'user'",
+                    params![conversation_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if title.as_deref() == Some("New chat") && msg_count <= 1 {
+                let flat: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
+                let auto_title: String = flat.chars().take(60).collect();
+                if !auto_title.is_empty() {
+                    let _ = conn.execute(
+                        "UPDATE chat_conversations SET title = ?1 WHERE id = ?2",
+                        params![auto_title, conversation_id],
+                    );
+                }
+            }
+        }
+        conn.query_row(
+            "SELECT id, conversation_id, role, content, meta_json, badge, created_at \
+             FROM chat_messages WHERE id = ?1",
+            params![id],
+            msg_from_row,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// Full-field update of the mutable conversation settings (the frontend
+    /// always holds the whole row, so no partial-update semantics needed).
+    pub fn update_conversation(
+        &self,
+        id: i64,
+        title: &str,
+        mode: &str,
+        skill_id: Option<&str>,
+        apply_mode: &str,
+    ) -> Result<ChatConversation, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE chat_conversations SET title = ?1, mode = ?2, skill_id = ?3, \
+             apply_mode = ?4, updated_at = strftime('%s','now') WHERE id = ?5",
+            params![title, mode, skill_id, apply_mode, id],
+        )
+        .map_err(|e| e.to_string())?;
+        drop(conn);
+        self.get_conversation(id)
+    }
+
+    pub fn set_conversation_summary(
+        &self,
+        id: i64,
+        summary: Option<&str>,
+        summary_upto_msg_id: Option<i64>,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE chat_conversations SET summary = ?1, summary_upto_msg_id = ?2 WHERE id = ?3",
+            params![summary, summary_upto_msg_id, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_message_meta(
+        &self,
+        message_id: i64,
+        meta_json: Option<&str>,
+        badge: Option<&str>,
+    ) -> Result<ChatMessage, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE chat_messages SET meta_json = ?1, badge = ?2 WHERE id = ?3",
+            params![meta_json, badge, message_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, conversation_id, role, content, meta_json, badge, created_at \
+             FROM chat_messages WHERE id = ?1",
+            params![message_id],
+            msg_from_row,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn clear_conversation_history(&self, id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM chat_messages WHERE conversation_id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE chat_conversations SET summary = NULL, summary_upto_msg_id = NULL, \
+             updated_at = strftime('%s','now') WHERE id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_conversation(&self, id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM chat_conversations WHERE id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1963,7 +2270,7 @@ mod tests {
         let db = Db::new(path.clone()).unwrap();
         let conn = db.conn.lock().unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 4);
+        assert_eq!(v, SCHEMA_VERSION, "v3 db migrated through v4/v5 to current schema");
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM board_links", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "existing wikilink migrated");
         drop(conn);
@@ -1972,6 +2279,136 @@ mod tests {
         assert_eq!(db.resolve_wikilink(src_id, "OldDst").unwrap(), Some(dst_id));
         db.delete_board(src_id).unwrap();
         db.delete_board(dst_id).unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn chat_conversations_crud_autotitle_and_cascade() {
+        let (db, _p) = temp_db("chat");
+        let b = db.create_board("ChatBoard").unwrap();
+        let conv = db
+            .create_conversation(b.id, "New chat", "do", None, "ask")
+            .unwrap();
+        assert_eq!(conv.board_id, b.id);
+        assert_eq!(conv.title, "New chat");
+        let m1 = db
+            .append_message(conv.id, "user", "Explain fractions simply please", None, None)
+            .unwrap();
+        assert_eq!(m1.role, "user");
+        // First user message auto-titles an untitled conversation.
+        let convs = db.list_conversations(b.id).unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].title, "Explain fractions simply please");
+        let m2 = db
+            .append_message(conv.id, "assistant", "Sure — a fraction is a part of a whole.", None, Some("UNVERIFIED"))
+            .unwrap();
+        assert_eq!(m2.badge.as_deref(), Some("UNVERIFIED"));
+        let msgs = db.get_messages(conv.id).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1].content, "Sure — a fraction is a part of a whole.");
+        // Update + summary round-trip.
+        let upd = db
+            .update_conversation(conv.id, "Fractions", "explain", Some("study"), "auto")
+            .unwrap();
+        assert_eq!(upd.mode, "explain");
+        assert_eq!(upd.skill_id.as_deref(), Some("study"));
+        assert_eq!(upd.apply_mode, "auto");
+        db.set_conversation_summary(conv.id, Some("discussed fractions"), Some(m2.id))
+            .unwrap();
+        let convs = db.list_conversations(b.id).unwrap();
+        assert_eq!(convs[0].summary.as_deref(), Some("discussed fractions"));
+        assert_eq!(convs[0].summary_upto_msg_id, Some(m2.id));
+        // Message meta/badge rewrite (proposal accept/reject persistence).
+        let upd_msg = db
+            .update_message_meta(m2.id, Some("{\"proposals\":[]}"), Some("VERIFIED"))
+            .unwrap();
+        assert_eq!(upd_msg.badge.as_deref(), Some("VERIFIED"));
+        assert_eq!(upd_msg.meta_json.as_deref(), Some("{\"proposals\":[]}"));
+        // Clear history empties messages + summary but keeps the conversation.
+        db.clear_conversation_history(conv.id).unwrap();
+        assert!(db.get_messages(conv.id).unwrap().is_empty());
+        let convs = db.list_conversations(b.id).unwrap();
+        assert_eq!(convs[0].summary, None);
+        // Delete conversation removes it; board permanent-delete cascades.
+        let conv2 = db
+            .create_conversation(b.id, "Second", "do", None, "ask")
+            .unwrap();
+        db.append_message(conv2.id, "user", "hello", None, None).unwrap();
+        db.delete_conversation(conv.id).unwrap();
+        let convs = db.list_conversations(b.id).unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].id, conv2.id);
+        db.delete_board(b.id).unwrap();
+        assert!(db.list_conversations(b.id).unwrap().is_empty());
+        assert!(db.get_messages(conv2.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_v4_db_adds_chat_tables() {
+        let path = std::env::temp_dir().join(format!("whiteboard-test-{}-v4chat.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+        let board_id;
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE boards (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                    tags TEXT NOT NULL DEFAULT '[]', deleted_at INTEGER
+                );
+                CREATE TABLE canvas_snapshots (
+                    board_id INTEGER PRIMARY KEY, json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                CREATE TABLE notes (
+                    board_id INTEGER PRIMARY KEY, content TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                CREATE VIRTUAL TABLE search_fts USING fts5(
+                    board_id UNINDEXED, board_name, note_text, tokenize='porter'
+                );
+                CREATE TABLE board_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, board_id INTEGER NOT NULL,
+                    canvas_json TEXT NOT NULL DEFAULT '', note_text TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT 'auto',
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                    canvas_z BLOB, note_z BLOB, canvas_len INTEGER, note_len INTEGER
+                );
+                CREATE TABLE images (
+                    hash TEXT PRIMARY KEY, mime TEXT NOT NULL, data BLOB NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                CREATE TABLE board_links (
+                    source_id INTEGER NOT NULL, target_id INTEGER,
+                    raw_name TEXT NOT NULL, PRIMARY KEY (source_id, raw_name)
+                );
+                PRAGMA user_version = 4;
+                "#,
+            )
+            .unwrap();
+            conn.execute("INSERT INTO boards (name) VALUES ('V4Board')", []).unwrap();
+            board_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO notes (board_id, content) VALUES (?1, 'keep me')",
+                params![board_id],
+            )
+            .unwrap();
+        }
+        let db = Db::new(path.clone()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 5, "v4 db migrated to v5");
+        drop(conn);
+        let conv = db
+            .create_conversation(board_id, "New chat", "do", None, "ask")
+            .unwrap();
+        db.append_message(conv.id, "user", "hi", None, None).unwrap();
+        assert_eq!(db.get_messages(conv.id).unwrap().len(), 1);
+        db.delete_board(board_id).unwrap();
         let _ = std::fs::remove_file(&path);
     }
 }

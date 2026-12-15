@@ -24,13 +24,38 @@ export type BackupSkill = {
   updatedAt: string;
 };
 
+/** One chat message as stored in a v2 backup (mirror of the v5 DB row). */
+export type BackupChatMessage = {
+  role: string;
+  content: string;
+  meta_json?: string | null;
+  badge?: string | null;
+};
+
+/** One conversation in a v2 backup, matched to its board by name on import. */
+export type BackupChat = {
+  board_name: string;
+  conversation: {
+    title: string;
+    mode: string;
+    skill_id?: string | null;
+    apply_mode: string;
+    summary?: string | null;
+    summary_upto_msg_id?: number | null;
+  };
+  messages: BackupChatMessage[];
+};
+
 export type Backup = {
   app: "whiteboard";
-  version: 1;
+  /** v1: boards+skills. v2 (AI Co-Pilot v2 Stage 2): additive `chats`. v1 files still parse. */
+  version: 1 | 2;
   exported_at: string;
   boards: BackupBoard[];
   /** Custom AI skills (imported markdown skills) — additive, backward compatible. */
   skills?: BackupSkill[];
+  /** Chat conversations per board (v2) — additive; absent in v1 files. */
+  chats?: BackupChat[];
 };
 
 const BackupBoardSchema = z.object({
@@ -56,16 +81,37 @@ const BackupSkillSchema = z.object({
   updatedAt: z.string().default(""),
 });
 
+const BackupChatMessageSchema = z.object({
+  role: z.string(),
+  content: z.string(),
+  meta_json: z.string().nullable().optional(),
+  badge: z.string().nullable().optional(),
+});
+
+const BackupChatSchema = z.object({
+  board_name: z.string(),
+  conversation: z.object({
+    title: z.string().default("New chat"),
+    mode: z.string().default("do"),
+    skill_id: z.string().nullable().optional(),
+    apply_mode: z.string().default("ask"),
+    summary: z.string().nullable().optional(),
+    summary_upto_msg_id: z.number().nullable().optional(),
+  }),
+  messages: z.array(BackupChatMessageSchema).default([]),
+});
+
 const BackupSchema = z.object({
   app: z.literal("whiteboard"),
-  version: z.literal(1),
+  version: z.union([z.literal(1), z.literal(2)]),
   exported_at: z.string(),
   boards: z.array(BackupBoardSchema),
   skills: z.array(BackupSkillSchema).default([]),
+  chats: z.array(BackupChatSchema).default([]),
 });
 
-export function buildBackup(boards: BackupBoard[], exportedAt = new Date().toISOString(), skills: BackupSkill[] = []): Backup {
-  return { app: "whiteboard", version: 1, exported_at: exportedAt, boards, skills };
+export function buildBackup(boards: BackupBoard[], exportedAt = new Date().toISOString(), skills: BackupSkill[] = [], chats: BackupChat[] = []): Backup {
+  return { app: "whiteboard", version: 2, exported_at: exportedAt, boards, skills, chats };
 }
 
 export function serializeBackup(backup: Backup): string {

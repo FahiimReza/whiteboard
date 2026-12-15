@@ -2,6 +2,7 @@ export type Shortcut = { id: string; keys: string; action: string };
 
 export const SHORTCUTS: Shortcut[] = [
   { id: "ai-palette", keys: "Ctrl+K", action: "Open AI actions palette" },
+  { id: "chat-focus", keys: "Ctrl+L", action: "Open chat panel and focus composer" },
   { id: "quick-capture", keys: "Ctrl+Shift+N", action: "Quick capture: new note fast" },
   { id: "save", keys: "Ctrl+S", action: "Save canvas and note now" },
   { id: "present", keys: "Ctrl+P", action: "Presentation mode (step frames)" },
@@ -20,4 +21,8 @@ export function isQuickCaptureChord(e: { ctrlKey?: boolean; metaKey?: boolean; s
 
 export function isHelpChord(e: { ctrlKey?: boolean; metaKey?: boolean; key?: string }): boolean {
   return Boolean((e.ctrlKey || e.metaKey) && e.key === "/");
+}
+
+export function isChatChord(e: { ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean; key?: string }): boolean {
+  return Boolean((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key?.toLowerCase() === "l");
 }

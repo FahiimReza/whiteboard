@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { stripReasoning, unwrapTextEnvelope } from "./jsonText";
+import type { ModelSettings } from "./api";
 import { RewriteJsonSchema } from "./schemas";
 
 export { stripReasoning, extractJsonObject, unwrapTextEnvelope } from "./jsonText";
@@ -190,4 +191,217 @@ export async function llmStream(
     }
   }
   return stripReasoning(accumulated);
+}
+
+// ---------------------------------------------------------------------------
+// Multi-turn chat (AI Co-Pilot v2 Stage 2). Existing llmComplete/llmStream
+// signatures above are unchanged for their current callers/tests.
+// ---------------------------------------------------------------------------
+
+export type ChatRole = "system" | "user" | "assistant" | "tool";
+
+/** One turn as the chat panel holds it; `images` are data URLs. */
+export type ChatTurnInput = { role: ChatRole; content: string; images?: string[] };
+
+export type WireContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } };
+
+export type WireMessage = { role: ChatRole; content: string | WireContentPart[] };
+
+/**
+ * Assemble wire messages for the chat endpoint. Image parts are included
+ * only when the active model supports vision; on text-only models they are
+ * dropped (text kept) so a stored conversation replays sensibly anywhere.
+ * Pure — unit-tested directly.
+ */
+export function buildWireMessages(turns: ChatTurnInput[], vision: boolean): WireMessage[] {
+  return turns.map((t) => {
+    if (t.role !== "user" || !t.images?.length || !vision) {
+      return { role: t.role, content: t.content };
+    }
+    const parts: WireContentPart[] = [{ type: "text", text: t.content }];
+    for (const url of t.images) parts.push({ type: "image_url", image_url: { url } });
+    return { role: t.role, content: parts };
+  });
+}
+
+/**
+ * Per-model sampling preset from the registry settings of the active model
+ * (Stage 1 Model Manager). All fields optional; unknown/absent → server
+ * defaults. b13269 accepts temperature/top_k/top_p/min_p/typical_p and
+ * presence/frequency penalties per request (spike-verified 2026-12-16).
+ */
+export async function llmActiveSampling(): Promise<SamplingOpts> {
+  try {
+    const { api } = await import("./api");
+    const models = await api.listModels();
+    const active = models.find((m) => m.active);
+    return samplingFromSettings(active?.settings);
+  } catch {
+    return {};
+  }
+}
+
+export function samplingFromSettings(s: ModelSettings | undefined | null): SamplingOpts {
+  if (!s) return {};
+  const out: SamplingOpts = {};
+  if (typeof s.temperature === "number") out.temperature = s.temperature;
+  if (typeof s.top_p === "number") out.top_p = s.top_p;
+  if (typeof s.top_k === "number") out.top_k = s.top_k;
+  if (typeof s.min_p === "number") out.min_p = s.min_p;
+  if (typeof s.presence_penalty === "number") out.presence_penalty = s.presence_penalty;
+  return out;
+}
+
+export type SamplingOpts = {
+  temperature?: number;
+  top_p?: number;
+  top_k?: number;
+  min_p?: number;
+  typical_p?: number;
+  presence_penalty?: number;
+  frequency_penalty?: number;
+  max_tokens?: number;
+};
+
+function samplingFields(o: SamplingOpts): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const k of ["temperature", "top_p", "top_k", "min_p", "typical_p", "presence_penalty", "frequency_penalty", "max_tokens"] as const) {
+    const v = o[k];
+    if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+  }
+  return out;
+}
+
+async function chatEndpoint(visionNeeded: boolean): Promise<{ port: number; token: string; vision: boolean }> {
+  const [port, token, , vision] = await llmEndpoint();
+  if (visionNeeded && !vision) {
+    throw new Error(
+      "The active AI model is text-only and cannot see images. Download and switch to a vision model in Settings → Local AI models.",
+    );
+  }
+  return { port, token, vision };
+}
+
+/** Non-streaming multi-turn chat. Reasoning (when the server separates it) is returned apart from content. */
+export async function llmChat(
+  turns: ChatTurnInput[],
+  opts: { signal?: AbortSignal; sampling?: SamplingOpts; timeoutMs?: number } = {},
+): Promise<{ content: string; reasoning: string }> {
+  const needsVision = turns.some((t) => t.role === "user" && t.images?.length);
+  const { port, token, vision } = await chatEndpoint(needsVision);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? 300_000);
+  const onAbort = () => ctrl.abort();
+  opts.signal?.addEventListener("abort", onAbort, { once: true });
+  let res: Response;
+  try {
+    res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        model: "local",
+        messages: buildWireMessages(turns, vision),
+        temperature: opts.sampling?.temperature ?? 0.3,
+        ...samplingFields(opts.sampling ?? {}),
+      }),
+      signal: ctrl.signal,
+    });
+  } catch (e) {
+    if (opts.signal?.aborted) throw new Error("AI request cancelled.");
+    throw unreachable(port, e);
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onAbort);
+  }
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`Local AI server returned ${res.status}: ${body.slice(0, 300)}`);
+  }
+  const data = await res.json();
+  const msg = data?.choices?.[0]?.message;
+  const content = typeof msg?.content === "string" ? stripReasoning(msg.content) : "";
+  const reasoning = typeof msg?.reasoning_content === "string" ? msg.reasoning_content : "";
+  return { content, reasoning };
+}
+
+/**
+ * Streaming multi-turn chat. `onToken` gets accumulated visible content
+ * (reasoning stripped); `onReasoning` gets accumulated reasoning text when
+ * the server sends it as `reasoning_content` deltas. Resolves with both.
+ */
+export async function llmStreamChat(
+  turns: ChatTurnInput[],
+  opts: {
+    signal?: AbortSignal;
+    onToken?: (accumulatedContent: string) => void;
+    onReasoning?: (accumulatedReasoning: string) => void;
+    sampling?: SamplingOpts;
+  } = {},
+): Promise<{ content: string; reasoning: string }> {
+  const needsVision = turns.some((t) => t.role === "user" && t.images?.length);
+  const { port, token, vision } = await chatEndpoint(needsVision);
+  let res: Response;
+  try {
+    res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        model: "local",
+        messages: buildWireMessages(turns, vision),
+        stream: true,
+        temperature: opts.sampling?.temperature ?? 0.3,
+        ...samplingFields(opts.sampling ?? {}),
+      }),
+      signal: opts.signal,
+    });
+  } catch (e) {
+    if (opts.signal?.aborted) throw new Error("cancelled");
+    throw unreachable(port, e);
+  }
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`Local AI server returned ${res.status}: ${body.slice(0, 300)}`);
+  }
+  if (!res.body) throw new Error("Local AI server returned no streaming body");
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let accumulated = "";
+  let reasoning = "";
+  let buffer = "";
+  for (;;) {
+    let chunk: ReadableStreamReadResult<Uint8Array>;
+    try {
+      chunk = await reader.read();
+    } catch (e) {
+      if (opts.signal?.aborted) throw new Error("cancelled");
+      throw e;
+    }
+    if (chunk.done) break;
+    buffer += decoder.decode(chunk.value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      const payload = trimmed.slice(5).trim();
+      if (payload === "[DONE]") continue;
+      try {
+        const json = JSON.parse(payload);
+        const delta = json?.choices?.[0]?.delta;
+        if (typeof delta?.reasoning_content === "string" && delta.reasoning_content) {
+          reasoning += delta.reasoning_content;
+          opts.onReasoning?.(reasoning);
+        }
+        if (typeof delta?.content === "string" && delta.content) {
+          accumulated += delta.content;
+          opts.onToken?.(stripReasoning(accumulated));
+        }
+      } catch {
+        // partial SSE line split across chunks; ignore and continue
+      }
+    }
+  }
+  return { content: stripReasoning(accumulated), reasoning };
 }
