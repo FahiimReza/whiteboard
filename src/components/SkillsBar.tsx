@@ -129,7 +129,7 @@ export function SkillsBar({
           <input
             name="skillMessage"
             className="min-w-0 flex-1 rounded border px-2 py-1.5 dark:bg-neutral-800"
-            placeholder="e.g. solve the rest · tighten this · quiz me"
+            placeholder="e.g. draw a flowchart · solve the rest · quiz me"
             aria-label="Skill request"
             autoFocus
           />

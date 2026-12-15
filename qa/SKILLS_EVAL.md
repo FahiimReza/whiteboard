@@ -1,6 +1,6 @@
 # Skills eval — results (Stage 5)
 
-Date: 2026-12-15. Cases: `qa/skills_eval.json` (50 cases, 10 per built-in skill).
+Date: 2026-12-15 (Canvas cases added same day). Cases: `qa/skills_eval.json` (60 cases, 10 per built-in skill).
 Runner: `src/lib/agent/__tests__/skillsEval.test.ts` — runs the real skill
 `run` + `verifier` pipeline with a **FakeLLM** (canned or sequenced responses)
 and a **FakeSandbox** (canned results). No live model, no network, no Worker.
@@ -10,7 +10,7 @@ Re-run: `npm test -- src/lib/agent/__tests__/skillsEval.test.ts`.
 eval (real prompts through the sidecar, judged against the same expectations)
 has NOT been run — it needs the installed app / a running sidecar.
 
-## Result (after fixes below): 50/50 cases pass
+## Result (after fixes below): 60/60 cases pass
 
 | Skill | Cases | VERIFIED | UNVERIFIED | Notes |
 |---|---:|---:|---:|---|
@@ -19,7 +19,8 @@ has NOT been run — it needs the installed app / a running sidecar.
 | data | 10 | 9 | 1 | total/average/percent-buffer/projection/budget/chart over tables + number list, figures independently recomputed; no-numbers input UNVERIFIED, no change |
 | study | 10 | 6 | 4 | quiz questions VERIFIED only when every citation is verbatim in the source note; fake/mixed citations and empty note UNVERIFIED |
 | code | 10 | 4 | 6 | VERIFIED only on clean sandbox runs (incl. 4000-char output cap case); timeout, sandbox error, non-JS language, and missing code block UNVERIFIED |
-| **Total** | **50** | **35** | **15** | |
+| canvas | 10 | 0 | 9 (+1 FAILED-AND-REPAIRED) | Flowchart/mindmap/list/columns built from validated JSON with expected labels, frame grouping, bound arrows; duplicate/self/reverse edges dropped and counted; invalid-JSON retry repairs once, always-invalid/empty propose nothing; check/outline modes propose no elements. Content is model judgment, so first-try success is honestly UNVERIFIED. Also LIVE-verified with the real model (11-node deploy flowchart persisted to DB) |
+| **Total** | **60** | **35** | **24 (+1 repaired)** | |
 
 ## Bugs this eval found on its first run (46/51 incl. shape test) — fixed
 

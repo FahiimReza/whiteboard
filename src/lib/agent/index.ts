@@ -11,6 +11,7 @@ import { createWritingSkill } from "@/lib/agent/skills/writing";
 import { createDataSkill } from "@/lib/agent/skills/data";
 import { createStudySkill } from "@/lib/agent/skills/study";
 import { createCodeSkill } from "./skills/code";
+import { createCanvasSkill } from "@/lib/agent/skills/canvas";
 import type { Skill } from "@/lib/agent/types";
 
 const BUILT_IN: Skill[] = [
@@ -18,6 +19,7 @@ const BUILT_IN: Skill[] = [
   createWritingSkill(),
   createDataSkill(),
   createStudySkill(),
+  createCanvasSkill(),
 ];
 
 export function createAgent(opts: {

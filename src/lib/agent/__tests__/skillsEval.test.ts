@@ -16,6 +16,7 @@ import { createWritingSkill } from "../skills/writing";
 import { createDataSkill } from "../skills/data";
 import { createStudySkill } from "../skills/study";
 import { createCodeSkill } from "../skills/code";
+import { createCanvasSkill } from "../skills/canvas";
 import type { Mode, Skill, SkillRunInput } from "../types";
 
 type SandboxResult = { ok: boolean; output: string; timedOut: boolean; error?: string };
@@ -38,6 +39,8 @@ type EvalCase = {
     noteContains?: string[];
     messageContains?: string[];
     evidenceContains?: string[];
+    elementCountMin?: number;
+    labelsContain?: string[];
   };
 };
 
@@ -82,6 +85,7 @@ function skillFor(c: EvalCase): Skill {
     case "data": return createDataSkill();
     case "study": return createStudySkill();
     case "code": return createCodeSkill({ llm: fakeLlm(c), sandbox: fakeSandbox(c) });
+    case "canvas": return createCanvasSkill();
     default: throw new Error(`unknown skill in eval case ${c.id}: ${c.skill}`);
   }
 }
@@ -109,9 +113,9 @@ describe("skills eval set shape", () => {
   it("has exactly 10 cases per built-in skill", () => {
     const counts = new Map<string, number>();
     for (const c of cases) counts.set(c.skill, (counts.get(c.skill) ?? 0) + 1);
-    expect([...counts.keys()].sort()).toEqual(["code", "data", "math", "study", "writing"]);
+    expect([...counts.keys()].sort()).toEqual(["canvas", "code", "data", "math", "study", "writing"]);
     for (const [skill, n] of counts) expect(n, skill).toBe(10);
-    expect(cases.length).toBe(50);
+    expect(cases.length).toBe(60);
   });
 });
 
@@ -130,6 +134,16 @@ describe("skills eval (FakeLLM)", () => {
       }
       for (const s of c.expect.evidenceContains ?? []) {
         expect(r.badgeEvidence.join(" ")).toContain(s);
+      }
+      if (c.expect.elementCountMin !== undefined) {
+        expect((r.change?.elements ?? []).length).toBeGreaterThanOrEqual(c.expect.elementCountMin);
+      }
+      for (const s of c.expect.labelsContain ?? []) {
+        const els = (r.change?.elements ?? []) as Array<Record<string, any>>;
+        const labels = els
+          .map((e) => String(e.label?.text ?? e.text ?? e.name ?? ""))
+          .join("\n");
+        expect(labels, `element labels should contain ${JSON.stringify(s)}; got: ${labels}`).toContain(s);
       }
     });
   }

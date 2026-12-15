@@ -162,6 +162,7 @@ export default function App() {
   const savedTimer = useRef<any>(null);
 
   const showError = useCallback((e: unknown) => {
+    console.error(e);
     setError(e instanceof Error ? e.message : String(e));
   }, []);
 
@@ -270,6 +271,14 @@ export default function App() {
           label: `${skill.name} — ${result.badge}`,
           summary: `${result.message ?? ""}${caveat}`,
         };
+        // Canvas skills return Excalidraw skeletons; convert and APPEND to the
+        // existing scene (preview-apply replaces the scene with proposed.elements).
+        if (result.change.elements?.length) {
+          const els = linkBoundElements(
+            convertToExcalidrawElements(result.change.elements as any[], { regenerateIds: false }) as any[],
+          );
+          proposed.elements = [...elementsRef.current, ...els];
+        }
         setAiPreview({ proposed, before });
       } else {
         setBackupMsg(`${result.badge}: ${result.message ?? ""}${caveat}`.trim());

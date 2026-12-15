@@ -27,7 +27,9 @@ export function stickySkeleton(x: number, y: number, text: string, id: string, b
 }
 
 export function frameSkeleton(x: number, y: number, width: number, height: number, name: string, id: string): AnyEl {
-  return { type: "frame", id, x, y, width, height, name };
+  // Excalidraw's convertToExcalidrawElements iterates frame.children (ids of
+  // grouped elements) — it must always be an array, even when empty.
+  return { type: "frame", id, x, y, width, height, name, children: [] as string[] };
 }
 
 export type Rect = { id: string; x: number; y: number; width: number; height: number };

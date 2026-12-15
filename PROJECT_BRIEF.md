@@ -47,7 +47,7 @@ one model. Multi-user, sync, and collaboration are **not** present in any form.
 | Bundled sidecar | `llama-server` stub exe 10,240 bytes + 30 DLLs totalling 62,869,504 bytes (in `resources/`) |
 | Model (downloaded at runtime, not bundled) | 2,497,280,736 bytes on user disk |
 | Feature checklist | 29/30 DONE, 1 BLOCKED (voice notes); Skills rows 31–38 DONE (unit-verified; Math path also LIVE-verified) — see §6 / `FEATURES.md` |
-| Tests | 172 frontend + 35 Rust, all passing; clippy clean (re-run 2026-12-15 during the Skills round). |
+| Tests | 190 frontend + 35 Rust, all passing; clippy clean (re-run 2026-12-15 during the Skills round). |
 
 ---
 
@@ -573,6 +573,7 @@ installed app via CDP-driven UI automation + DB/file checks.
 | 36 | Code skill + Worker sandbox | DONE | `lib/agent/skills/code.ts`, `codeSandboxWorker.ts` | Unit (FakeSandbox); build emits worker chunk | JS/TS only; other languages UNVERIFIED |
 | 37 | Custom skills + Settings editor | DONE | `lib/agent/custom.ts` (`wb_skills`); `SettingsModal.tsx`; backup `skills[]` | Unit (round-trip/merge) | Read/propose tools only, by design |
 | 38 | Question classification + Continue | DONE | `lib/agent/classify.ts`, `continue.ts`; App wiring | Unit (continue) | Deterministic/offline classification |
+| 39 | Canvas tasks skill | DONE | `lib/agent/skills/canvas.ts`; App converts skeletons + appends in preview flow; `frameSkeleton` children fix (`lib/canvasElements.ts`) | Unit + eval + Live (deploy flowchart → DB) | Creates new elements; rearranging existing canvas text remains Ctrl+K Cluster |
 
 ### 6.1 Keyboard shortcuts (complete)
 
@@ -705,7 +706,11 @@ with quoted `badgeEvidence`.
   total/average/percent/projection/budget; verifier independently recomputes from the
   original note), Study (Q/A/C/T quiz + flashcards + concept map; verbatim-citation
   verifier vs the original note; per-board `wb_study_<id>` state), Code (JS/TS in a
-  captive-console Worker, 10 s terminate, 4000-char cap; proposal only after a clean run).
+  captive-console Worker, 10 s terminate, 4000-char cap; proposal only after a clean run),
+  Canvas tasks (any request → validated JSON ops → deterministic flowchart/mindmap/list/
+  columns skeletons with bound arrows and a grouped title frame; `runSkill` converts and
+  appends them so preview-apply stays atomic; first-try success is UNVERIFIED — content is
+  model judgment — invalid-JSON retry yields FAILED-AND-REPAIRED).
 - **Classify + Continue** (`classify.ts`, `continue.ts`): deterministic question
   classification (`from-your-notes|computable|general-knowledge|needs-current-information`
   + caveat/how-to-verify) gates the reply framing so notes-grounded answers don't
@@ -726,7 +731,7 @@ with quoted `badgeEvidence`.
 
 | Suite | Count | Covers | Command |
 |---|---|---|---|
-| Frontend (vitest, `src/lib/__tests__/` + `src/lib/agent/__tests__/` + `skills/__tests__/`, node env) | **172 tests / 22 files, PASS** (re-run 2026-12-15) | Pre-Skills lib suites (aiActions, aiChange, ask, backup, backlinks, canvasElements, exportBoard, markdown, perf, schemas, shortcuts, theme) + agent suites: router, orchestrator, continue, custom-skill round-trip, math/writing/data/study/code skills, and `skillsEval` (51 tests executing `qa/skills_eval.json`: 10 cases/skill with FakeLLM/FakeSandbox) | `npm test` |
+| Frontend (vitest, `src/lib/__tests__/` + `src/lib/agent/__tests__/` + `skills/__tests__/`, node env) | **190 tests / 23 files, PASS** (re-run 2026-12-15) | Pre-Skills lib suites (aiActions, aiChange, ask, backup, backlinks, canvasElements, exportBoard, markdown, perf, schemas, shortcuts, theme) + agent suites: router, orchestrator, continue, custom-skill round-trip, math/writing/data/study/code/canvas skills, and `skillsEval` (61 tests executing `qa/skills_eval.json`: 10 cases/skill × 6 builtins with FakeLLM/FakeSandbox) | `npm test` |
 | Rust (`cargo test`) | **35 tests, PASS** (re-run 2026-12-15) | As previously inventoried (db/enc/llm_sidecar/model_manager/settings/lib) — count grew since the earlier audit; Rust code unchanged this round | `cargo test --manifest-path src-tauri\Cargo.toml` |
 | Lint | **PASS** (2026-12-15) | `eslint src && tsc --noEmit` (strict TS). Note: `npm run build` also typechecks tests — the eval test uses `@ts-expect-error` shims for `node:fs` because `@types/node` is not installed | `npm run lint` |
 | Clippy | **PASS** (2026-12-15, exit 0) | `cargo clippy -- -D warnings` clean on the current tree/toolchain (the 4 style warnings recorded at audit time no longer occur) | `cargo clippy --manifest-path src-tauri\Cargo.toml --all-targets -- -D warnings` |
@@ -834,7 +839,7 @@ typed wrapper in `src/lib/api.ts`.
 |---|---|---|
 | Dev (desktop) | `npm run tauri dev` | Runs `npm run dev` (Vite on `http://localhost:1420`, strict port) + Rust shell. **Do not wait on it in automation with short timeouts — builds/runs are slow** (observed 10+ min stalls). |
 | Dev (frontend only) | `npm run dev` | Browser at :1420 — but **Tauri IPC does not exist** there; backend flows can't be exercised in a plain browser. |
-| Frontend tests | `npm test` | vitest, 172 tests (incl. skills eval set) |
+| Frontend tests | `npm test` | vitest, 190 tests (incl. skills eval set) |
 | Rust tests | `cargo test --manifest-path src-tauri\Cargo.toml` | 35 tests. On the reference machine `cargo` is **not on PATH** in fresh shells: `$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"` first. |
 | Lint | `npm run lint` | `eslint src && tsc --noEmit` |
 | Clippy | `cargo clippy --manifest-path src-tauri\Cargo.toml --all-targets -- -D warnings` | PASS (2026-12-15) |
@@ -886,7 +891,7 @@ Install (silent): `whiteboard_0.1.0_x64-setup.exe /S` → installs to
 | Browser-download exports | **Replaced** by native dialogs (multiple-download prompts, no path choice). Done — listed so nobody reintroduces `downloadBlob` paths. |
 | Auto-update | **Not configured** (no updater plugin/endpoints). Scaffolded nowhere; adding it needs signing keys + an update feed decision. |
 | Embeddings for Ask | Deferred: FTS5 + term-score fallback shipped; embeddings need a second model download + vector plumbing. Architecture makes this an `ask.ts` replacement, not a rewrite (§12.2). |
-| Skills framework (#31–38) | **Shipped 2026-12-15** (§7.5): registry/router/orchestrator, 5 builtins, custom markdown skills, classification, Continue. Remaining gap: live-Qwen per-skill eval (only Math LIVE-verified end-to-end; writing/study/code verified via FakeLLM/FakeSandbox + `qa/skills_eval.json`). |
+| Skills framework (#31–39) | **Shipped 2026-12-15** (§7.5): registry/router/orchestrator, 6 builtins (incl. Canvas tasks), custom markdown skills, classification, Continue. Remaining gap: live-Qwen per-skill eval (Math and Canvas LIVE-verified end-to-end; writing/study/code verified via FakeLLM/FakeSandbox + `qa/skills_eval.json`). |
 
 ### 12.2 Easy vs hard from the current architecture
 
