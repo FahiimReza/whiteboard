@@ -4,6 +4,13 @@ import { normalizeTheme } from "@/lib/theme";
 import { confirmAsync } from "@/lib/confirm";
 import { useFocusTrap } from "@/lib/useFocusTrap";
 import CreditsModal from "@/components/CreditsModal";
+import {
+  loadStoredSkills,
+  storeSkills,
+  parseCustomSkill,
+  serializeCustomSkill,
+} from "@/lib/agent/custom";
+import type { CustomSkill } from "@/lib/agent/types";
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -15,10 +22,12 @@ export default function SettingsModal({
   open,
   onClose,
   onSaved,
+  onSkillsChanged,
 }: {
   open: boolean;
   onClose: () => void;
   onSaved: (s: SaveSettingsResult) => void;
+  onSkillsChanged?: () => void;
 }) {
   const [layers, setLayers] = useState(99);
   const [threads, setThreads] = useState(0);
@@ -38,6 +47,9 @@ export default function SettingsModal({
   const [showCredits, setShowCredits] = useState(false);
   const [updBusy, setUpdBusy] = useState(false);
   const [updMsg, setUpdMsg] = useState("");
+  const [customSkills, setCustomSkills] = useState<CustomSkill[]>([]);
+  const [skillDraft, setSkillDraft] = useState("");
+  const [skillMsg, setSkillMsg] = useState("");
   const trapRef = useRef<HTMLDivElement>(null);
   useFocusTrap(trapRef, open);
 
@@ -53,6 +65,8 @@ export default function SettingsModal({
   useEffect(() => {
     if (!open) return;
     setError("");
+    setCustomSkills(loadStoredSkills());
+    setSkillMsg("");
     api
       .getSettings()
       .then((s) => {
@@ -258,6 +272,127 @@ export default function SettingsModal({
             </button>
           </div>
           {pruneMsg && <p className="text-xs text-gray-500 dark:text-gray-400">{pruneMsg}</p>}
+        </fieldset>
+        <fieldset className="border rounded p-2 space-y-2 dark:border-neutral-600">
+          <legend className="text-sm font-bold px-1">Custom AI skills</legend>
+          <p className="text-xs text-gray-500 dark:text-gray-400">
+            Add a skill as Markdown with front-matter (name, description, instructions, examples). Custom skills only use read/propose tools — they cannot run code or use the network. Stored locally and included in backups.
+          </p>
+          {customSkills.map((s) => (
+            <div key={s.id} className="flex items-center gap-2 text-sm">
+              <span className="flex-1 truncate">
+                {s.name} <span className="opacity-60">({s.enabled ? "enabled" : "disabled"})</span>
+              </span>
+              <button
+                className="border rounded px-2 py-0.5 text-xs"
+                aria-pressed={s.enabled}
+                onClick={() => {
+                  const next = customSkills.map((x) => (x.id === s.id ? { ...x, enabled: !x.enabled, updatedAt: new Date().toISOString() } : x));
+                  setCustomSkills(next);
+                  storeSkills(next);
+                  onSkillsChanged?.();
+                }}
+              >
+                {s.enabled ? "Disable" : "Enable"}
+              </button>
+              <button
+                className="border rounded px-2 py-0.5 text-xs"
+                onClick={() => setSkillDraft(serializeCustomSkill(s))}
+              >
+                Edit
+              </button>
+              <button
+                className="border rounded px-2 py-0.5 text-xs"
+                title={`Export ${s.name} as .md`}
+                onClick={async () => {
+                  try {
+                    const { save } = await import("@tauri-apps/plugin-dialog");
+                    const { writeTextFile } = await import("@tauri-apps/plugin-fs");
+                    const { downloadDir, join } = await import("@tauri-apps/api/path");
+                    const dir = await downloadDir();
+                    const suggested = await join(dir, `${s.id}.md`);
+                    const path = await save({
+                      defaultPath: suggested,
+                      filters: [{ name: "Markdown", extensions: ["md"] }],
+                    });
+                    if (!path) { setSkillMsg("Export cancelled."); return; }
+                    await writeTextFile(path, serializeCustomSkill(s));
+                    setSkillMsg(`Exported ${s.name} to ${path}`);
+                  } catch (e) {
+                    setSkillMsg(`Export failed: ${String(e)}`);
+                  }
+                }}
+              >
+                Export
+              </button>
+              <button
+                className="border border-red-400 text-red-600 rounded px-2 py-0.5 text-xs"
+                onClick={async () => {
+                  if (!(await confirmAsync(`Delete custom skill "${s.name}"?`))) return;
+                  const next = customSkills.filter((x) => x.id !== s.id);
+                  setCustomSkills(next);
+                  storeSkills(next);
+                  onSkillsChanged?.();
+                }}
+              >
+                Delete
+              </button>
+            </div>
+          ))}
+          <textarea
+            value={skillDraft}
+            onChange={(e) => setSkillDraft(e.target.value)}
+            rows={6}
+            className="w-full border rounded px-2 py-1 font-mono text-xs dark:bg-neutral-800"
+            placeholder={"---\nname: My Skill\ndescription: What it does\ninstructions: |\n  System guidance…\nexamples:\n  - example request\n---\n"}
+            aria-label="Custom skill markdown (front-matter)"
+          />
+          <div className="flex gap-2">
+            <button
+              className="border rounded px-2 py-1 text-sm"
+              onClick={() => {
+                setSkillMsg("");
+                try {
+                  const parsed = parseCustomSkill(skillDraft);
+                  const next = [...customSkills.filter((x) => x.id !== parsed.id), parsed];
+                  setCustomSkills(next);
+                  storeSkills(next);
+                  setSkillDraft("");
+                  setSkillMsg(`Saved "${parsed.name}".`);
+                  onSkillsChanged?.();
+                } catch (e) {
+                  setSkillMsg(String(e));
+                }
+              }}
+            >
+              Add / update from text
+            </button>
+            <label className="border rounded px-2 py-1 text-sm cursor-pointer">
+              Import .md file
+              <input
+                type="file"
+                accept=".md,.markdown,text/markdown"
+                className="hidden"
+                aria-label="Import custom skill markdown file"
+                onChange={async (e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = "";
+                  if (!f) return;
+                  try {
+                    const parsed = parseCustomSkill(await f.text());
+                    const next = [...customSkills.filter((x) => x.id !== parsed.id), parsed];
+                    setCustomSkills(next);
+                    storeSkills(next);
+                    setSkillMsg(`Imported "${parsed.name}".`);
+                    onSkillsChanged?.();
+                  } catch (err) {
+                    setSkillMsg(String(err));
+                  }
+                }}
+              />
+            </label>
+          </div>
+          {skillMsg && <p className="text-xs text-gray-500 dark:text-gray-400" role="status">{skillMsg}</p>}
         </fieldset>
         {error && <div className="text-sm text-red-600 break-words">{error}</div>}
         <div className="flex gap-2">

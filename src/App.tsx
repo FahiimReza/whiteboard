@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useRef, Component, type ReactNode } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef, Component, type ReactNode } from "react";
 import { Excalidraw, convertToExcalidrawElements, exportToBlob, exportToSvg } from "@excalidraw/excalidraw";
 import "@excalidraw/excalidraw/index.css";
 import NotePreview from "@/components/NotePreview";
@@ -25,6 +25,7 @@ import StatusPill from "@/components/StatusPill";
 import TemplatesModal from "@/components/TemplatesModal";
 import PresentationMode from "@/components/PresentationMode";
 import AiPreviewModal from "@/components/AiPreviewModal";
+import { SkillsBar, SkillChip } from "@/components/SkillsBar";
 import ShortcutsHelp from "@/components/ShortcutsHelp";
 import QuickCapture from "@/components/QuickCapture";
 import BacklinksPanel from "@/components/BacklinksPanel";
@@ -52,6 +53,14 @@ import { TEMPLATE_LABELS, templateSkeletons, type TemplateId } from "@/lib/canva
 import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { writeFile, writeTextFile } from "@tauri-apps/plugin-fs";
 import { downloadDir, join } from "@tauri-apps/api/path";
+import { llmComplete } from "@/lib/aiClient";
+import { createAgent } from "@/lib/agent";
+import { createCodeSandbox } from "@/lib/agent/codeSandbox";
+import { analyzeContinue, continuePrompt } from "@/lib/agent/continue";
+import { hasAsked, markAsked } from "@/lib/agent/orchestrator";
+import { classifyQuestion } from "@/lib/agent/classify";
+import { loadStoredSkills, mergeStoredSkills } from "@/lib/agent/custom";
+import type { Mode } from "@/lib/agent/types";
 
 /** Native save-dialog export (#1): asks the user where to save (defaulting
  * to the Downloads folder), then writes via the scoped fs plugin. Browser
@@ -136,6 +145,11 @@ export default function App() {
   const [pendingTemplate, setPendingTemplate] = useState<{ boardId: number; template: TemplateId } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [error, setError] = useState("");
+  const [skillsOpen, setSkillsOpen] = useState(false);
+  const [activeSkillId, setActiveSkillId] = useState<string | null>(null);
+  const [skillMode, setSkillMode] = useState<Mode>("do");
+  const [skillBusy, setSkillBusy] = useState(false);
+  const [skillsVersion, setSkillsVersion] = useState(0);
 
   const apiRef = useRef<any>(null);
   const elementsRef = useRef<any[]>([]);
@@ -156,6 +170,159 @@ export default function App() {
     if (savedTimer.current) clearTimeout(savedTimer.current);
     savedTimer.current = setTimeout(() => setSaved(false), 1200);
   }, []);
+
+  /*
+   * Skills agent (Stage 1/2): pluggable skills over the current board.
+   * Every run produces a ProposedChange shown in the preview; nothing is
+   * applied until the user Accepts (atomically, undoable via Ctrl+Z).
+   */
+  const agent = useMemo(() => {
+    try {
+      return createAgent({
+        llm: (prompt) => llmComplete(prompt, {}, undefined, { temperature: 0.4 }),
+        sandbox: createCodeSandbox(),
+      });
+    } catch {
+      return null;
+    }
+  }, [skillsVersion]);
+
+  const runSkill = useCallback(
+    async (message: string) => {
+      if (!agent) {
+        setBackupMsg("AI skills are unavailable in this build.");
+        return;
+      }
+      if (activeId == null) {
+        setBackupMsg("Select a board first.");
+        return;
+      }
+      setSkillsOpen(false);
+      setSkillBusy(true);
+      try {
+      const canvasText = elementsRef.current
+        .filter((el: any) => el.type === "text" && !el.isDeleted)
+        .map((el: any) => String(el.text ?? ""))
+        .join("\n");
+      const context = {
+        note,
+        canvasText,
+        selection: null,
+        boardNames: boards.filter((b) => !b.deleted_at).map((b) => b.name),
+      };
+      const classification = classifyQuestion(message, context);
+
+      let skillId = activeSkillId;
+      let routeMode = skillMode;
+      if (skillId === null) {
+        const decision = await agent.router.route(
+          message,
+          context,
+          agent.registry.enabled().map((s) => s.id),
+        );
+        skillId = decision.skills[0] ?? "general";
+        if (decision.mode) routeMode = decision.mode;
+      }
+      if (!skillId || skillId === "general") {
+        const caveat =
+          classification.cls === "needs-current-information" || classification.cls === "general-knowledge"
+            ? `${classification.caveat} ${classification.howToVerify}`
+            : "";
+        setBackupMsg(
+          caveat
+            ? caveat
+            : "General mode: use Ctrl+K (AI actions) or Ask notes. Pick a skill for verified work like math, tables, or quizzes.",
+        );
+        return;
+      }
+      const entry = agent.registry.get(skillId);
+      const skill =
+        entry && "run" in entry
+          ? entry
+          : entry
+            ? agent.registry.asSkill(entry as any)
+            : null;
+      if (!skill) {
+        setBackupMsg(`Unknown skill "${skillId}".`);
+        return;
+      }
+      const input = {
+        skill,
+        mode: routeMode,
+        message,
+        context,
+        boardId: activeId,
+        llm: (prompt: string) => llmComplete(prompt, {}, undefined, { temperature: 0.4 }),
+      };
+      const result = await agent.orchestrator.run(input, { boardId: activeId });
+      const caveat =
+        classification.cls === "needs-current-information" || classification.cls === "general-knowledge"
+          ? `\n${classification.caveat}`
+          : "";
+      const before: BoardSnapshot = {
+        elements: JSON.parse(JSON.stringify(elementsRef.current)),
+        files: apiRef.current?.getFiles?.() ?? {},
+        note,
+      };
+      if (result.change) {
+        const proposed: ProposedChange = {
+          ...result.change,
+          label: `${skill.name} — ${result.badge}`,
+          summary: `${result.message ?? ""}${caveat}`,
+        };
+        setAiPreview({ proposed, before });
+      } else {
+        setBackupMsg(`${result.badge}: ${result.message ?? ""}${caveat}`.trim());
+      }
+      } finally {
+        setSkillBusy(false);
+      }
+    },
+    [agent, activeId, activeSkillId, skillMode, note, boards],
+  );
+
+  const runContinue = useCallback(async () => {
+    if (activeId == null) return;
+    setSkillsOpen(false);
+    const analysis = analyzeContinue(note, hasAsked(activeId, "continue"));
+    if (analysis.askUser) {
+      markAsked(activeId, "continue");
+      setBackupMsg(analysis.styleHint);
+      return;
+    }
+    try {
+      const prompt = continuePrompt("Continue where I stopped", analysis.stopPoint, note);
+      const continuation = await llmComplete(prompt, {}, undefined, { temperature: 0.4 });
+      if (!continuation.trim()) {
+        setBackupMsg("Nothing to continue yet — the note looks complete there.");
+        return;
+      }
+      const proposed: ProposedChange = {
+        label: "Continue where I stopped — UNVERIFIED",
+        note: `${note}\n\n${continuation.trim()}`,
+        summary: "Proposed continuation in your style (model judgment — review before accepting).",
+      };
+      const before: BoardSnapshot = {
+        elements: JSON.parse(JSON.stringify(elementsRef.current)),
+        files: apiRef.current?.getFiles?.() ?? {},
+        note,
+      };
+      setAiPreview({ proposed, before });
+    } catch (e) {
+      showError(e);
+    }
+  }, [activeId, note]);
+
+  const skillLabel = useMemo(() => {
+    if (activeSkillId === null) return "Auto";
+    if (activeSkillId === "general") return "General";
+    return agent?.registry.get(activeSkillId)?.name ?? activeSkillId;
+  }, [agent, activeSkillId]);
+
+  const skillOptions = useMemo(
+    () => (agent ? agent.registry.enabled().map((s) => ({ id: s.id, name: s.name })) : []),
+    [agent],
+  );
 
   // (Global shortcuts are registered in an effect below, after flushPending.)
 
@@ -587,7 +754,7 @@ export default function App() {
         note: await api.getNote(b.id),
       });
     }
-    return buildBackup(out);
+    return buildBackup(out, new Date().toISOString(), loadStoredSkills());
   }, [boards, flushPending]);
 
   const exportBackupJson = useCallback(async () => {
@@ -629,9 +796,14 @@ export default function App() {
         }
         if (board.note) await api.saveNote(created.id, board.note);
       }
+      const skillCount = backup.skills?.length ?? 0;
+      if (skillCount) {
+        mergeStoredSkills(backup.skills as any);
+        setSkillsVersion((v) => v + 1);
+      }
       await load();
       await refreshNotesMeta();
-      setBackupMsg(`Imported ${backup.boards.length} board(s).`);
+      setBackupMsg(`Imported ${backup.boards.length} board(s)${skillCount ? ` and ${skillCount} custom skill(s)` : ""}.`);
     },
     [flushPending, load, refreshNotesMeta],
   );
@@ -878,6 +1050,10 @@ export default function App() {
           <button className="border rounded px-2 py-1" onClick={() => setHelpOpen(true)} title="Shortcuts (Ctrl+/)" aria-label="Keyboard shortcuts help">
             ⌨ ?
           </button>
+        </div>
+        <div className="flex gap-1">
+          <SkillChip label={skillLabel} onClick={() => setSkillsOpen(true)} />
+          <span className="text-xs opacity-60 self-center">{skillMode === "do" ? "Do it for me" : skillMode}</span>
         </div>
         <button
           className="border rounded px-2 py-1"
@@ -1149,6 +1325,18 @@ export default function App() {
           }}
         />
         <AskPanel open={askOpen} onClose={() => setAskOpen(false)} onNavigate={(id) => selectBoard(id)} />
+        <SkillsBar
+          open={skillsOpen}
+          onClose={() => setSkillsOpen(false)}
+          selected={activeSkillId}
+          onSelectedChange={setActiveSkillId}
+          mode={skillMode}
+          onModeChange={setSkillMode}
+          skills={skillOptions}
+          onRun={(msg) => void runSkill(msg).catch(showError)}
+          onContinue={() => void runContinue().catch(showError)}
+          busy={skillBusy}
+        />
         <AiPreviewModal
           proposed={aiPreview?.proposed ?? null}
           before={aiPreview?.before ?? { elements: [], files: {}, note: "" }}
@@ -1202,6 +1390,7 @@ export default function App() {
         <SettingsModal
           open={settingsOpen}
           onClose={() => setSettingsOpen(false)}
+          onSkillsChanged={() => setSkillsVersion((v) => v + 1)}
           onSaved={(r) => {
             setThemeSetting(normalizeTheme(r.settings.theme));
             if (r.restart_error) {

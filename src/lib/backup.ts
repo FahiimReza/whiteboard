@@ -13,11 +13,24 @@ export type BackupBoard = {
   note: string;
 };
 
+export type BackupSkill = {
+  id: string;
+  name: string;
+  description: string;
+  instructions: string;
+  examples: string[];
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+};
+
 export type Backup = {
   app: "whiteboard";
   version: 1;
   exported_at: string;
   boards: BackupBoard[];
+  /** Custom AI skills (imported markdown skills) — additive, backward compatible. */
+  skills?: BackupSkill[];
 };
 
 const BackupBoardSchema = z.object({
@@ -32,15 +45,27 @@ const BackupBoardSchema = z.object({
   note: z.string(),
 });
 
+const BackupSkillSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().default(""),
+  instructions: z.string().default(""),
+  examples: z.array(z.string()).default([]),
+  enabled: z.boolean().default(true),
+  createdAt: z.string().default(""),
+  updatedAt: z.string().default(""),
+});
+
 const BackupSchema = z.object({
   app: z.literal("whiteboard"),
   version: z.literal(1),
   exported_at: z.string(),
   boards: z.array(BackupBoardSchema),
+  skills: z.array(BackupSkillSchema).default([]),
 });
 
-export function buildBackup(boards: BackupBoard[], exportedAt = new Date().toISOString()): Backup {
-  return { app: "whiteboard", version: 1, exported_at: exportedAt, boards };
+export function buildBackup(boards: BackupBoard[], exportedAt = new Date().toISOString(), skills: BackupSkill[] = []): Backup {
+  return { app: "whiteboard", version: 1, exported_at: exportedAt, boards, skills };
 }
 
 export function serializeBackup(backup: Backup): string {

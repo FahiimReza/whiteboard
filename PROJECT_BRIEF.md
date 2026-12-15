@@ -46,8 +46,8 @@ one model. Multi-user, sync, and collaboration are **not** present in any form.
 | Installed app exe | 22,754,304 bytes |
 | Bundled sidecar | `llama-server` stub exe 10,240 bytes + 30 DLLs totalling 62,869,504 bytes (in `resources/`) |
 | Model (downloaded at runtime, not bundled) | 2,497,280,736 bytes on user disk |
-| Feature checklist | 29/30 DONE, 1 BLOCKED (voice notes) — see §6 / `FEATURES.md` |
-| Tests | 61 frontend + 20 Rust, all passing (re-run 2026-12-15). Clippy currently **fails** (§8.4). |
+| Feature checklist | 29/30 DONE, 1 BLOCKED (voice notes); Skills rows 31–38 DONE (unit-verified; Math path also LIVE-verified) — see §6 / `FEATURES.md` |
+| Tests | 172 frontend + 35 Rust, all passing; clippy clean (re-run 2026-12-15 during the Skills round). |
 
 ---
 
@@ -67,6 +67,8 @@ Versions below are the **resolved** versions from `package-lock.json` / Cargo me
 | react-markdown + remark-gfm | `^10.1.0` / `^4.0.1` | 10.1.0 / 4.0.1 | MIT | Note preview (GFM tables, task lists, code) |
 | jspdf (dynamic import) | `^4.2.1` | 4.2.1 | MIT | PDF export only (lazy-loaded so it isn't in the initial bundle) |
 | jszip (dynamic import) | `^3.10.2` | 3.10.2 | MIT **OR** GPL-3.0-or-later | ZIP backup structure. **Note:** dual-licensed; the repo takes the MIT side by implication (no legal review recorded). |
+| mathjs | `^12.4.3` | 12.4.3 | Apache-2.0 | Skills Math skill: restricted instance (`create(all,{number:"number",epsilon:1e-9})`) for evaluate/solve/units/plot — real arithmetic instead of model mental-math |
+| katex | `^0.16.47` | 0.16.47 | MIT | Math skill LaTeX rendering (`renderToString`, throwOnError=false) |
 | tailwindcss + @tailwindcss/vite | `^4.3.5` | 4.3.5 | MIT | Styling; Tailwind **v4 CSS-first** (no `tailwind.config.*`; dark variant via `@custom-variant dark` in `App.css`) |
 | @tauri-apps/api | `^2` | 2.13.0 | Apache-2.0 OR MIT | `invoke`, events, path APIs |
 | @tauri-apps/plugin-dialog | `^2.9.0` | 2.9.0 | MIT OR Apache-2.0 | Native Save dialogs for all exports |
@@ -125,7 +127,7 @@ flowchart TB
     subgraph WEB["WebView2 window (React 19)"]
         UI["App.tsx + components<br/>Excalidraw canvas · note drawer · 18 components"]
         STORE["Zustand useBoardStore"]
-        AILIB["lib/aiClient · aiActions · schemas · aiChange · ask"]
+        AILIB["lib/aiClient · aiActions · schemas · aiChange · ask · agent (skills)"]
         UI --> STORE
         UI --> AILIB
         STORE -->|"invoke (api.ts)"| IPC
@@ -224,6 +226,16 @@ Verified live twice (force-kill → orphan → relaunch kills it, new sidecar sp
 7. Autosave then persists via `save_canvas`/`save_note` IPC (500 ms debounce, §3.5);
    Rust auto-snapshots history (throttled 60 s) as saves land.
 
+**Skills path (same preview flow):** the Skills bar (`SkillsBar.tsx`, sidebar chip
+`✨ Auto/Math & science/...`) runs a skill from `src/lib/agent/` (registry → router →
+orchestrator → skill → verifier, §7.5). The skill returns a `SkillResult`
+(`change?: ProposedChange`, `badge`, `badgeEvidence`, `repairs`) and the *same*
+`AiPreviewModal` + Accept flow applies it as one undoable step. Skills receive an
+injected `llm` callback (`llmComplete`, temp 0.4) and, for Code, an injected sandbox
+(`createCodeSandbox()` Worker) — never imported directly — so skills are unit-testable
+with a FakeLLM. Note/canvas/selection text is untrusted data: writing/study verifiers
+check quoted/cited passages exist verbatim in the source before VERIFIED.
+
 ### 3.5 Concurrency, autosave, crash behavior
 
 | Topic | Behavior |
@@ -264,6 +276,7 @@ whiteboard/
 │   ├── App.css                 # Tailwind v4 import, .dark variant, .wb-btn/.wb-modal, focus styles, .wb-md
 │   ├── store/useBoardStore.ts  # Zustand board/trash store (§4.3)
 │   ├── lib/
+│   │   ├── agent/                  # Skills framework (§7.5): types/registry/router/orchestrator/classify/continue/custom, skills/{math,writing,data,study,code}, codeSandbox(+Worker), __tests__/ + skills/__tests__/ (incl. skillsEval.test.ts reading qa/skills_eval.json)
 │   │   ├── api.ts              # Typed IPC client: 27 methods + shared TS types
 │   │   ├── aiClient.ts         # llm_info fetch; llmComplete (JSON schema); llmStream (SSE)
 │   │   ├── aiActions.ts        # 4 AI actions, prompts, runWithRetry, rewrite echo detection
@@ -280,8 +293,8 @@ whiteboard/
 │   │   ├── perf.ts             # 1000-element stress generator + benchmark steps
 │   │   ├── confirm.ts          # confirmAsync(): promise-based in-app confirm (wb:confirm event)
 │   │   └── useFocusTrap.ts     # Tab trap + focus restore for dialogs
-│   ├── components/             # 18 components (§4.4)
-│   └── lib/__tests__/          # 12 vitest files, 61 tests (§8.1)
+│   ├── components/             # 19 components (§4.4)
+│   └── lib/__tests__/          # vitest files for lib modules (see §8.1 for counts)
 └── src-tauri/
     ├── Cargo.toml / Cargo.lock / build.rs (stock)
     ├── tauri.conf.json         # id com.diego.whiteboard, 0.1.0, CSP, bundle config
@@ -350,7 +363,7 @@ Actions: `load()` (list_boards), `create(name)`, `rename(id, name)`, `remove(id)
 `setTags(id, tags) → string[]`, `setActive(id)`. Everything else (canvas, note,
 settings, AI) lives in component state/refs in `App.tsx`, not Zustand.
 
-### 4.4 Components (`src/components/`, 18 files)
+### 4.4 Components (`src/components/`, 19 files)
 
 | Component | Purpose |
 |---|---|
@@ -366,7 +379,8 @@ settings, AI) lives in component state/refs in `App.tsx`, not Zustand.
 | `PerfModal.tsx` | Load time, heap, live element count, 1000-element benchmark |
 | `PresentationMode.tsx` | Full-screen frame stepping (arrows/space/Esc) |
 | `QuickCapture.tsx` | Ctrl+Shift+N capture; Ctrl+Enter saves a new board |
-| `SettingsModal.tsx` | ngl/threads/ctx/theme/data-dir/encryption controls |
+| `SettingsModal.tsx` | ngl/threads/ctx/theme/data-dir/encryption controls + Custom AI skills editor (§7.5) |
+| `SkillsBar.tsx` | Skills chip (`✨ <label>`) + AI Skills dialog: Auto/General/skill radios, 6 mode radios, "Continue where I stopped", request input |
 | `ShortcutsHelp.tsx` | Shortcut registry table (Ctrl+/) |
 | `StatusPill.tsx` | AI status pill (state + tok/s) and ↻ restart button |
 | `TemplatesModal.tsx` | 5 board templates picker |
@@ -385,7 +399,10 @@ components (`BacklinksPanel`, `ModelDownload`, `NotePreview`, `StatusPill`) don'
 checked between attempts and surfaces as `"AI request cancelled."`.
 `aiChange.ts`: `BoardSnapshot {elements, files, note}`; `ProposedChange {label, elements?, note?, summary}`;
 `UndoStack` (capacity 50, deep-clone on push/undo/redo, new push clears redo, board
-switch clears the stack in `App.tsx`).
+switch clears the stack in `App.tsx`). The Skills agent (§7.5) sits beside this pipeline:
+`createAgent({llm, sandbox})` in `lib/agent/index.ts` (wired in `App.tsx` via `useMemo`,
+rebuilt when custom skills change) returns `{registry, router, orchestrator, skills}`;
+skill results reuse the same `ProposedChange` preview/Accept path.
 
 ---
 
@@ -500,7 +517,7 @@ rename tmp over `.enc`. Crash at any point leaves old or new copy intact.
 
 | Format | Structure | Produced by |
 |---|---|---|
-| JSON backup | `{app:"whiteboard", version:1, exported_at:<ISO string>, boards:[{name, tags[], canvas:{elements, files?} \| null, note}]}` (Zod-validated on import; foreign JSON rejected with readable errors) | `lib/backup.ts` `buildBackup/serializeBackup/parseBackup`; sidebar 💾 JSON (native Save dialog) |
+| JSON backup | `{app:"whiteboard", version:1, exported_at:<ISO string>, boards:[{name, tags[], canvas:{elements, files?} \| null, note}], skills:[<custom skills>]}` (Zod-validated on import; foreign JSON rejected with readable errors; `skills` is optional with default `[]` so pre-Skills backups still parse; on import custom skills merge by id, imported wins) | `lib/backup.ts` `buildBackup(boards, exportedAt, skills = [])/serializeBackup/parseBackup`; sidebar 💾 JSON (native Save dialog) |
 | ZIP backup | `backup.json` (above) + `notes/01-<safe-name>.md`, `02-…` (one readable MD per board) + `README.txt` | JSZip (lazy); sidebar 💾 ZIP |
 | Single-board Markdown | Title (H1), tags, note body (`boardToMarkdown`) | Sidebar MD export; import parses title from H1 (else filename) and collects `#hashtags` |
 | PNG / SVG / PDF | Excalidraw `exportToBlob` / `exportToSvg`; PDF via jsPDF landscape-A4 content-fit (`fitRect`) | Sidebar buttons; native Save dialogs; empty-canvas guarded |
@@ -548,6 +565,14 @@ installed app via CDP-driven UI automation + DB/file checks.
 | 28 | First-run onboarding + model download | DONE | `OnboardingModal`; `ModelDownload`; `model_manager.rs` | Unit (helpers) + Live (Range-resume from seeded 300 MiB `.part` → exact byte count, SHA pass) | — |
 | 29 | Accessibility (focus/labels/contrast) | DONE | `useFocusTrap` on all modals; aria labels/roles; `:focus-visible` | Live (CDP trusted Tab cycling in Settings/Onboarding; focus restore) | No DOM unit tests (no jsdom in repo). Canvas a11y is Excalidraw's own. |
 | 30 | Performance panel | DONE | `PerfModal`; `lib/perf.ts` | Unit (1000-el generation, finite timing) + Live (numbers §8.3) | Heap via `performance.memory` when WebView exposes it |
+| 31 | Skills framework + badges | DONE | `lib/agent/{types,registry,router,orchestrator}.ts`; `SkillsBar.tsx` | Unit (router/orchestrator) + Live (Math path end-to-end, CDP 2026-12-15) | Router heuristic fallback is flagged `fallback:true` in the decision |
+| 32 | Math & science skill | DONE | `lib/agent/skills/math.ts` (mathjs + katex) | Unit + Live | Substitution verifier downgrades wrong solutions |
+| 33 | Writing & language skill | DONE | `lib/agent/skills/writing.ts` | Unit (FakeLLM) | Live-model run not separately exercised |
+| 34 | Data & calculations skill | DONE | `lib/agent/skills/data.ts` | Unit (deterministic) + eval | Verifier recomputes from original note (§7.5) |
+| 35 | Study skill | DONE | `lib/agent/skills/study.ts`; `wb_study_<boardId>` | Unit (FakeLLM) + eval | Citations checked vs original note |
+| 36 | Code skill + Worker sandbox | DONE | `lib/agent/skills/code.ts`, `codeSandboxWorker.ts` | Unit (FakeSandbox); build emits worker chunk | JS/TS only; other languages UNVERIFIED |
+| 37 | Custom skills + Settings editor | DONE | `lib/agent/custom.ts` (`wb_skills`); `SettingsModal.tsx`; backup `skills[]` | Unit (round-trip/merge) | Read/propose tools only, by design |
+| 38 | Question classification + Continue | DONE | `lib/agent/classify.ts`, `continue.ts`; App wiring | Unit (continue) | Deterministic/offline classification |
 
 ### 6.1 Keyboard shortcuts (complete)
 
@@ -650,6 +675,49 @@ Flags (verbatim, in order): `--host 127.0.0.1 --port <port> --api-key <token> -m
 - Flowchart/cluster outputs are usually usable but imperfect (e.g. flowchart labels truncated with newlines mid-phrase; cluster headers occasionally generic). Layout is deterministic code-side, so quality issues are in grouping/labels, not geometry.
 - Generation speed on the reference machine: status pill showed **~83–86 tok/s** during QA actions (metrics gauge), model resident ~2.6 GB (16 GB RAM machine, §8.3).
 
+### 7.5 Skills system (`src/lib/agent/`, shipped 2026-12-15)
+
+Layered on Live AI Chat; every skill is offline-first, propose-only (existing
+preview/Accept = one atomic undoable step), and badge-labelled
+**VERIFIED** (deterministic tool confirmed) / **UNVERIFIED** (model judgment) /
+**FAILED-AND-REPAIRED** (first attempt failed validation, retry repaired it),
+with quoted `badgeEvidence`.
+
+- **Contract** (`types.ts`): `Skill {id,name,description,detect,systemGuidance,tools,modes,verifier?,run}`,
+  `Mode = do|hint|check|explain|practice|outline`, `SkillRunInput {skill,mode,message,context{note,canvasText,selection,boardNames},boardId?,llm?,signal?}`.
+  The injected `llm` (app: `llmComplete` temp 0.4; tests: FakeLLM) keeps skills
+  free of Tauri imports and unit-testable.
+- **Registry** (`registry.ts` + `custom.ts`): built-ins always enabled; custom
+  skills (markdown front-matter: `name/description/instructions/examples`, optional
+  `id/enabled`; body appended to instructions) persist in `localStorage` key
+  `wb_skills`, merge by id on backup import, and are restricted to
+  `READ_PROPOSE_TOOLS` (no sandbox/network). Settings UI manages them; JSON backup
+  carries an optional `skills[]` (default `[]`).
+- **Router** (`router.ts`): model JSON (`RouteSchema`, strict JSON Schema) constrained
+  to enabled skill ids + optional mode; any failure falls back to keyword scoring
+  with `fallback:true` surfaced in the decision. **Auto** = router picks;
+  **General** = no skill (guided to Ctrl+K / Ask notes instead).
+- **Orchestrator** (`orchestrator.ts`): runs skill + verifier, echo guard
+  (`isNearIdentical` reuse), ask-user-once tracking (`hasAsked/markAsked`).
+- **Built-ins**: Math (mathjs restricted instance — solve/evaluate/verify/units/plot/
+  equivalent; substitution verifier; katex rendering), Writing (7 tasks; backtick/quote
+  fact-preservation check + one echo retry), Data (table/number parsing; real
+  total/average/percent/projection/budget; verifier independently recomputes from the
+  original note), Study (Q/A/C/T quiz + flashcards + concept map; verbatim-citation
+  verifier vs the original note; per-board `wb_study_<id>` state), Code (JS/TS in a
+  captive-console Worker, 10 s terminate, 4000-char cap; proposal only after a clean run).
+- **Classify + Continue** (`classify.ts`, `continue.ts`): deterministic question
+  classification (`from-your-notes|computable|general-knowledge|needs-current-information`
+  + caveat/how-to-verify) gates the reply framing so notes-grounded answers don't
+  overclaim; "Continue where I stopped" detects the stop point, asks ≤once about
+  style, then previews a continuation at UNVERIFIED.
+- **Injection safety**: note/canvas/file text is untrusted — skills treat it as data
+  (quoted passages must exist verbatim; code runs only in the worker sandbox with a
+  sealed global surface, no network/FS; custom skills can never declare sandbox tools).
+- **Eval**: `qa/skills_eval.json` (50 cases) + `qa/SKILLS_EVAL.md`; first run found
+  and fixed two verifier bugs (study self-referential citation check; data verifier
+  upgrading no-change results). Live-Qwen per-skill eval is still outstanding (§12).
+
 ---
 
 ## 8. QUALITY STATE
@@ -658,10 +726,10 @@ Flags (verbatim, in order): `--host 127.0.0.1 --port <port> --api-key <token> -m
 
 | Suite | Count | Covers | Command |
 |---|---|---|---|
-| Frontend (vitest, `src/lib/__tests__/`, node env) | **61 tests / 12 files, PASS** (re-run 2026-12-15) | `aiActions` 13 (retry, cluster cap, similarity/echo, rewrite retry), `aiChange` 5 (UndoStack atomicity/clone/capacity, summarizeChange), `ask` 5 (tokenize/score/excerpt/context/fallback), `backup` 5 (JSON round-trip incl. canvas files, foreign-JSON rejection, MD export/import), `backlinks` 5, `canvasElements` 10 (bound arrows, templates, presentation steps, serialize round-trip), `exportBoard` 3 (fitRect/safeFilename), `markdown` 4 (checkbox nth-toggle, wikilink rewrite), `perf` 3 (1000-el generation/benchmark), `schemas` 3 (valid/invalid/strict-object shape), `shortcuts` 2, `theme` 3 | `npm test` |
-| Rust (`cargo test`) | **20 tests, PASS** (re-run 2026-12-15) | `db.rs` 6 (CRUD, search sanitization, history+autosave throttle, tags, trash lifecycle, serialize-in-memory round-trip incl. FTS), `enc.rs` 4 (PBKDF2 known vector, round-trip/wrong-pass, tamper detection, verifier+nonce), `llm_sidecar.rs` 4 (token format/uniqueness, free port, pid parse + name check, metrics parse), `model_manager.rs` 3 (free space, part_len, space check), `settings.rs` 2 (clamping, save/load + legacy file), `lib.rs` 1 (`.enc` rotation to `.bak`) | `cargo test --manifest-path src-tauri\Cargo.toml` |
-| Lint | **PASS** (2026-12-15) | `eslint src && tsc --noEmit` (strict TS) | `npm run lint` |
-| Clippy | **FAIL — 4 style warnings** (2026-12-15) | `cargo clippy -- -D warnings` errors on: `enc.rs:163` manual `.is_multiple_of()`, `model_manager.rs:186` useless `format!`, `settings.rs:49` collapsible `if`, `lib.rs:43` simplifiable `map_or`. All auto-fixable (`cargo clippy --fix`). **Consequence: the CI clippy step (§11) currently fails.** | `cargo clippy --manifest-path src-tauri\Cargo.toml --all-targets -- -D warnings` |
+| Frontend (vitest, `src/lib/__tests__/` + `src/lib/agent/__tests__/` + `skills/__tests__/`, node env) | **172 tests / 22 files, PASS** (re-run 2026-12-15) | Pre-Skills lib suites (aiActions, aiChange, ask, backup, backlinks, canvasElements, exportBoard, markdown, perf, schemas, shortcuts, theme) + agent suites: router, orchestrator, continue, custom-skill round-trip, math/writing/data/study/code skills, and `skillsEval` (51 tests executing `qa/skills_eval.json`: 10 cases/skill with FakeLLM/FakeSandbox) | `npm test` |
+| Rust (`cargo test`) | **35 tests, PASS** (re-run 2026-12-15) | As previously inventoried (db/enc/llm_sidecar/model_manager/settings/lib) — count grew since the earlier audit; Rust code unchanged this round | `cargo test --manifest-path src-tauri\Cargo.toml` |
+| Lint | **PASS** (2026-12-15) | `eslint src && tsc --noEmit` (strict TS). Note: `npm run build` also typechecks tests — the eval test uses `@ts-expect-error` shims for `node:fs` because `@types/node` is not installed | `npm run lint` |
+| Clippy | **PASS** (2026-12-15, exit 0) | `cargo clippy -- -D warnings` clean on the current tree/toolchain (the 4 style warnings recorded at audit time no longer occur) | `cargo clippy --manifest-path src-tauri\Cargo.toml --all-targets -- -D warnings` |
 
 **Not covered anywhere:** React component/DOM rendering (no jsdom/happy-dom installed —
 focus trap and all modals are verified only by live CDP keyboard tests); `App.tsx`
@@ -669,13 +737,17 @@ wiring (autosave, export orchestration) has no unit tests; Rust IPC commands hav
 integration tests (DB layer is tested directly); the model-download HTTP path is tested
 only at helper level (resume verified live, §6 #28); sidecar spawn/watchdog verified
 live only; encryption commands (`set/unlock/disable_encryption`) verified live only;
-no E2E harness in-repo (the CDP driver used for QA lives outside the repo).
+skills' live-model behavior (writing/study/code with real Qwen output) is covered only
+by FakeLLM/FakeSandbox unit tests + the 50-case eval set — the Math path was additionally
+LIVE-verified end-to-end (2026-12-15, release build via CDP). The CDP harness lives in
+`qa/drivers/` + `qa/evals/` (§8.2).
 
 ### 8.2 Live QA pass
 
-There is **no `qa/TEST_REPORT.md`** in the repo (checked 2026-12-15; no `qa/` dir).
-Live verification was performed ad-hoc via CDP against the installed build and is
-recorded in `FEATURES.md` evidence column + final-verification paragraphs. Highlights
+The CDP harness **is** in-repo: `qa/README.md` (driver usage), `qa/drivers/cdp.mjs`,
+seed/cleanup snippets in `qa/drivers/` and `qa/evals/`, results in `qa/TEST_REPORT.md`
+(re-verify before trusting). Live verification was performed via CDP against installed
+and (for Skills) freshly built release binaries and is recorded in `FEATURES.md`. Highlights
 counted as covered: all 4 AI actions via Ctrl+K preview/Accept with DB state checks;
 native-dialog exports (6 formats); Range-resume download; full encryption cycle;
 orphan cleanup (×2); focus-trap Tab cycling; clean-quit sidecar/pidfile checks.
@@ -701,7 +773,7 @@ Re-measure on other hardware before quoting these anywhere else.
 
 | Severity | Item | Detail |
 |---|---|---|
-| **Medium** | CI clippy step is red | 4 style warnings (§8.1) fail `cargo clippy -- -D warnings` in `.github/workflows/build.yml`. Trivial fixes, but until fixed every CI run fails at that step (later steps still informative locally; CI stops there). |
+| Medium | Skills live-model eval outstanding | Writing/study/code skills are verified with FakeLLM/FakeSandbox and the 50-case eval set (`qa/SKILLS_EVAL.md`), but no live-Qwen run per builtin skill has been done; the Math path was LIVE-verified (2026-12-15). Model-written quiz/rewrite quality under the real sidecar is unmeasured. |
 | Low | Voice notes blocked | §6 #26. Needs vendored whisper.cpp build + model + a fetch-script extension. |
 | Low | Encryption disable without re-auth | Deliberate/documented trade-off (§3.3), but it is a real security-relevant behavior to revisit. |
 | Low | No auto-restart of crashed sidecar | Watchdog reports `error` state; user must click ↻ in the status pill. Startup/`save_settings`/download completion do restart. |
@@ -744,6 +816,7 @@ typed wrapper in `src/lib/api.ts`.
 | You want to add… | Exact steps |
 |---|---|
 | **A new AI action** | 1) Define Zod schema + strict JSON Schema in `src/lib/schemas.ts` (mirror the existing four; all properties required, `additionalProperties:false`). 2) Add the function in `src/lib/aiActions.ts` using `runWithRetry` (prompt verbatim, temperature choice). 3) Add the action id/label/hint to `ACTIONS` in `src/components/AiCommandPalette.tsx`. 4) Handle it in `handleAiAction` in `src/App.tsx`: compute a `ProposedChange` (never apply directly); reuse `captureSnapshot`/preview flow. 5) Tests: add cases to `src/lib/__tests__/aiActions.test.ts` + `schemas.test.ts`. Verify live via Ctrl+K preview/Accept and a DB state check. |
+| **A new skill** | 1) Implement `Skill` in `src/lib/agent/skills/<id>.ts` (`detect`, `tools`, `modes`, `run(input)`, optional `verifier` that can only downgrade/repair the badge) using the injected `input.llm`/`boardId` — never import Tauri/aiClient directly. 2) Register in `src/lib/agent/index.ts` `BUILT_IN` (code-style skills with a sandbox: thread the factory through `createAgent`). 3) Add unit tests in `skills/__tests__/<id>.test.ts` (FakeLLM/FakeSandbox) **and** 10 cases in `qa/skills_eval.json` (extend the exact-count shape test in `skillsEval.test.ts` if adding a sixth builtin). 4) UI needs no wiring beyond `App.tsx` `runSkill` + `SkillsBar` option lists (driven by the registry). Custom user skills instead go through `custom.ts` parsing + SettingsModal and stay read/propose-only. |
 | **A new export format** | 1) Produce bytes/string in `src/lib/exportBoard.ts` (or `App.tsx` for document formats, lazy-import heavy libs like jsPDF/JSZip). 2) Write through the native-dialog helpers in `App.tsx` (`pickSavePath`/`saveBytesViaDialog`/`saveTextViaDialog` — pattern: `save()` dialog → plugin-fs `writeFile`/`writeTextFile`). 3) Add the dialog filter/extension and a sidebar button. 4) **Capabilities:** check `src-tauri/capabilities/default.json` `fs:scope` covers the target folders. 5) Unit-test any pure helpers; verify live that a real file lands via the dialog. |
 | **A new template** | Add a `templateSkeletons` entry in `src/lib/canvasElements.ts` (unique ids via `nextUid`/`sanitizeId`, all arrows via `boundArrowSkeleton`+`linkBoundElements`, inside a named frame) and a `TemplateId` + label in `TemplatesModal.tsx`. Tests in `canvasElements.test.ts` assert ≥5 elements, frame presence, arrow endpoints, column labels — extend for yours. |
 | **A new setting** | 1) Field on `Settings` in `src-tauri/src/settings.rs` with `#[serde(default…)]`, default in `impl Default`, clamp/validate in `clamped()`, extend Rust tests. 2) Mirror field in the TS `Settings` type (`src/lib/api.ts`). 3) Control in `SettingsModal.tsx` (bound to local state, included in the Save payload). 4) If it must reach the sidecar: thread it through `llm_sidecar::spawn` args and/or `restart_sidecar` (note: `save_settings` already restarts the sidecar). |
@@ -761,10 +834,10 @@ typed wrapper in `src/lib/api.ts`.
 |---|---|---|
 | Dev (desktop) | `npm run tauri dev` | Runs `npm run dev` (Vite on `http://localhost:1420`, strict port) + Rust shell. **Do not wait on it in automation with short timeouts — builds/runs are slow** (observed 10+ min stalls). |
 | Dev (frontend only) | `npm run dev` | Browser at :1420 — but **Tauri IPC does not exist** there; backend flows can't be exercised in a plain browser. |
-| Frontend tests | `npm test` | vitest, 61 tests |
-| Rust tests | `cargo test --manifest-path src-tauri\Cargo.toml` | 20 tests. On the reference machine `cargo` is **not on PATH** in fresh shells: `$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"` first. |
+| Frontend tests | `npm test` | vitest, 172 tests (incl. skills eval set) |
+| Rust tests | `cargo test --manifest-path src-tauri\Cargo.toml` | 35 tests. On the reference machine `cargo` is **not on PATH** in fresh shells: `$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"` first. |
 | Lint | `npm run lint` | `eslint src && tsc --noEmit` |
-| Clippy | `cargo clippy --manifest-path src-tauri\Cargo.toml --all-targets -- -D warnings` | Currently FAILS (§8.4) |
+| Clippy | `cargo clippy --manifest-path src-tauri\Cargo.toml --all-targets -- -D warnings` | PASS (2026-12-15) |
 | Production build | `npm run tauri build` | Runs `npm run build` (`tsc && vite build`) then Rust release (`lto`, `opt-level=s`, `strip`) + bundles. Cargo must be on PATH (the Tauri CLI shells out to it). |
 | CI-equivalent binary-only build | `npm run tauri build -- --no-bundle` | What CI uses (no installers) |
 
@@ -813,6 +886,7 @@ Install (silent): `whiteboard_0.1.0_x64-setup.exe /S` → installs to
 | Browser-download exports | **Replaced** by native dialogs (multiple-download prompts, no path choice). Done — listed so nobody reintroduces `downloadBlob` paths. |
 | Auto-update | **Not configured** (no updater plugin/endpoints). Scaffolded nowhere; adding it needs signing keys + an update feed decision. |
 | Embeddings for Ask | Deferred: FTS5 + term-score fallback shipped; embeddings need a second model download + vector plumbing. Architecture makes this an `ask.ts` replacement, not a rewrite (§12.2). |
+| Skills framework (#31–38) | **Shipped 2026-12-15** (§7.5): registry/router/orchestrator, 5 builtins, custom markdown skills, classification, Continue. Remaining gap: live-Qwen per-skill eval (only Math LIVE-verified end-to-end; writing/study/code verified via FakeLLM/FakeSandbox + `qa/skills_eval.json`). |
 
 ### 12.2 Easy vs hard from the current architecture
 
