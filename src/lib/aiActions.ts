@@ -1,0 +1,68 @@
+import { z } from "zod";
+import { llmComplete } from "./aiClient";
+import {
+  ClusterJsonSchema,
+  ClusterSchema,
+  FlowchartJsonSchema,
+  FlowchartSchema,
+  RewriteJsonSchema,
+  RewriteSchema,
+  SummaryJsonSchema,
+  SummarySchema,
+  type Clusters,
+  type Flowchart,
+  type Rewrite,
+  type Summary,
+} from "./schemas";
+
+export async function runWithRetry<T>(prompt: string, schema: unknown, zodSchema: z.ZodType<T>, max = 2): Promise<T> {
+  let lastErr = "";
+  for (let i = 0; i <= max; i++) {
+    const p = i === 0 ? prompt : `${prompt}\n\nPrevious output failed validation: ${lastErr}. Fix and return valid JSON.`;
+    try {
+      const raw = await llmComplete(p, schema);
+      return zodSchema.parse(JSON.parse(raw));
+    } catch (e) {
+      lastErr = String(e);
+    }
+  }
+  throw new Error(lastErr);
+}
+
+export type CanvasTextItem = { id: string; text: string };
+
+export function clusterElements(items: CanvasTextItem[]): Promise<Clusters> {
+  const list = items.map((i) => `- id=${i.id}: ${i.text}`).join("\n");
+  return runWithRetry(
+    `Group the following whiteboard text items into named topic clusters. ` +
+      `Every item id must appear in exactly one cluster. Use only the ids given.\n\n${list}`,
+    ClusterJsonSchema,
+    ClusterSchema,
+  );
+}
+
+export function summarizeText(text: string): Promise<Summary> {
+  return runWithRetry(
+    `Summarize the following notes in 2-4 sentences and extract concrete action items as short tasks.\n\n${text}`,
+    SummaryJsonSchema,
+    SummarySchema,
+  );
+}
+
+export function generateFlowchart(text: string): Promise<Flowchart> {
+  return runWithRetry(
+    `Create a simple flowchart from the following text. Give each node a short snake_case id and a short label. ` +
+      `x/y are layout hints (rough positions, any numbers are OK).\n\n${text}`,
+    FlowchartJsonSchema,
+    FlowchartSchema,
+  );
+}
+
+export function rewriteNote(text: string): Promise<Rewrite> {
+  return runWithRetry(
+    `Expand and rewrite the following markdown note. Improve clarity and structure, preserve all facts, ` +
+      `keep markdown formatting (headings, lists, checkboxes).\n\n${text}`,
+    RewriteJsonSchema,
+    RewriteSchema,
+  );
+}

@@ -1,0 +1,12 @@
+{
+  "$schema": "../schemas/capabilities-schema.json",
+  "identifier": "default",
+  "description": "default capability",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "opener:default",
+    "shell:allow-spawn",
+    "shell:allow-execute"
+  ]
+}
