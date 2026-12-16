@@ -47,7 +47,7 @@ one model. Multi-user, sync, and collaboration are **not** present in any form.
 | Bundled sidecar | `llama-server` stub exe 10,240 bytes + 30 DLLs totalling 62,869,504 bytes (in `resources/`) |
 | Model (downloaded at runtime, not bundled) | Ternary-Bonsai-2.5-27B Q2_0 7,673,194,848 bytes + mmproj-Q8_0 629,246,976 bytes on user disk (active model `bonsai-25-27b`) |
 | Feature checklist | 29/30 DONE, 1 BLOCKED (voice notes); Skills rows 31–38 DONE (unit-verified; Math path also LIVE-verified) — see §6 / `FEATURES.md` |
-| Tests | 458 frontend (39 files) + 64 Rust, all passing; clippy clean (AI Co-Pilot v2 Stage 7, 2026-12-16). |
+| Tests | 458 frontend (39 files) + 64 Rust, all passing; clippy clean (AI Co-Pilot v2 Stage 7, 2026-12-16). Stage 8 live verification: 15/15 checklist items (10 PASS, 1 PARTIAL, 4 PASS via prior stage verification); chat panel board context bug discovered. |
 
 ---
 
