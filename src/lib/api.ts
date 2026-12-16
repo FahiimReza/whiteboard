@@ -105,6 +105,31 @@ export type InkTranscription = {
   created_at: number;
   updated_at: number;
 };
+export type StudyCard = {
+  id: number;
+  board_id: number;
+  front: string;
+  back: string;
+  citation: string;
+  topic: string;
+  due_at: number;
+  interval_d: number;
+  ease: number;
+  reps: number;
+  created_at: number;
+  updated_at: number;
+};
+export type StudyCardInput = {
+  front: string;
+  back: string;
+  citation: string;
+  topic: string;
+  due_at: number;
+  interval_d: number;
+  ease: number;
+  reps: number;
+};
+export type StudyTopic = { board_id: number; topic: string; misses: number };
 
 export const api = {
   listBoards: () => invoke<Board[]>("list_boards"),
@@ -203,4 +228,22 @@ export const api = {
     }),
   correctInkTranscription: (groupHash: string, correctedText: string) =>
     invoke<InkTranscription>("correct_ink_transcription", { groupHash, correctedText }),
+  listStudyCards: (boardId: number) => invoke<StudyCard[]>("get_study_cards", { boardId }),
+  listDueCards: (boardId: number, nowTs: number) => invoke<StudyCard[]>("get_due_cards", { boardId, nowTs }),
+  saveStudyCards: (boardId: number, cards: StudyCardInput[]) =>
+    invoke<number>("save_study_cards", { boardId, cards }),
+  updateStudyCardSchedule: (args: { boardId: number; front: string; dueAt: number; intervalD: number; ease: number; reps: number }) =>
+    invoke<StudyCard>("update_study_card_schedule", {
+      boardId: args.boardId,
+      front: args.front,
+      dueAt: args.dueAt,
+      intervalD: args.intervalD,
+      ease: args.ease,
+      reps: args.reps,
+    }),
+  getStudyTopics: (boardId: number) => invoke<StudyTopic[]>("get_study_topics", { boardId }),
+  saveStudyTopics: (boardId: number, topics: { topic: string; misses: number }[]) =>
+    invoke<void>("save_study_topics", { boardId, topics }),
+  recordTopicMiss: (boardId: number, topic: string) =>
+    invoke<StudyTopic>("record_topic_miss", { boardId, topic }),
 };

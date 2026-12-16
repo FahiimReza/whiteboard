@@ -133,6 +133,64 @@ pub struct InkTranscription {
     pub updated_at: i64,
 }
 
+/// One spaced-repetition study card (v7; AI Co-Pilot v2 Stage 6). Unique per
+/// (board, front) so re-saving/migrating the same question never duplicates.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct StudyCard {
+    pub id: i64,
+    pub board_id: i64,
+    pub front: String,
+    pub back: String,
+    pub citation: String,
+    pub topic: String,
+    pub due_at: i64,
+    pub interval_d: f64,
+    pub ease: f64,
+    pub reps: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Card payload from the webview (study skill / backup import / legacy
+/// localStorage migration). Scheduling fields default to a fresh card.
+#[derive(Debug, Deserialize, Clone)]
+pub struct StudyCardInput {
+    pub front: String,
+    #[serde(default)]
+    pub back: String,
+    #[serde(default)]
+    pub citation: String,
+    #[serde(default)]
+    pub topic: String,
+    #[serde(default)]
+    pub due_at: i64,
+    #[serde(default)]
+    pub interval_d: f64,
+    #[serde(default = "default_ease")]
+    pub ease: f64,
+    #[serde(default)]
+    pub reps: i64,
+}
+
+fn default_ease() -> f64 {
+    2.5
+}
+
+/// Per-topic miss counter for weak-topic tracking (v7).
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct StudyTopic {
+    pub board_id: i64,
+    pub topic: String,
+    pub misses: i64,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct StudyTopicInput {
+    pub topic: String,
+    #[serde(default)]
+    pub misses: i64,
+}
+
 pub const HISTORY_KEEP_PER_BOARD: i64 = 50;
 pub const HISTORY_AUTO_THROTTLE_SECS: i64 = 60;
 /// Per-board ceiling on stored (compressed) history bytes (#15 size cap):
@@ -156,7 +214,10 @@ pub const HISTORY_MAX_BYTES_PER_BOARD: i64 = 8 * 1024 * 1024;
 /// content — history snapshots stay canvas+note only.
 /// v6 (AI Co-Pilot v2 Stage 3): `ink_transcriptions` — cached vision-model
 /// readings of clustered freedraw strokes, with user corrections.
-pub const SCHEMA_VERSION: i64 = 6;
+/// v7 (AI Co-Pilot v2 Stage 6): `study_cards` + `study_topics` — DB-backed
+/// spaced-repetition cards and weak-topic counters (replacing per-board
+/// localStorage study state). FK CASCADE like chats/ink.
+pub const SCHEMA_VERSION: i64 = 7;
 
 fn ink_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InkTranscription> {
     Ok(InkTranscription {
@@ -169,6 +230,34 @@ fn ink_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InkTranscription> {
         corrected_text: row.get(6)?,
         created_at: row.get(7)?,
         updated_at: row.get(8)?,
+    })
+}
+
+fn study_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StudyCard> {
+    Ok(StudyCard {
+        id: row.get(0)?,
+        board_id: row.get(1)?,
+        front: row.get(2)?,
+        back: row.get(3)?,
+        citation: row.get(4)?,
+        topic: row.get(5)?,
+        due_at: row.get(6)?,
+        interval_d: row.get(7)?,
+        ease: row.get(8)?,
+        reps: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
+    })
+}
+
+const STUDY_CARD_COLS: &str =
+    "id, board_id, front, back, citation, topic, due_at, interval_d, ease, reps, created_at, updated_at";
+
+fn topic_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StudyTopic> {
+    Ok(StudyTopic {
+        board_id: row.get(0)?,
+        topic: row.get(1)?,
+        misses: row.get(2)?,
     })
 }
 
@@ -587,6 +676,9 @@ impl Db {
         if version < 6 {
             self.migrate_to_v6(&conn)?;
         }
+        if version < 7 {
+            self.migrate_to_v7(&conn)?;
+        }
         // ensure at least one board (FTS row comes from the boards trigger)
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM boards", [], |r| r.get(0))
@@ -897,6 +989,41 @@ impl Db {
         Ok(())
     }
 
+    /// v6 -> v7: DB-backed study cards + weak-topic counters (AI Co-Pilot v2
+    /// Stage 6). Purely additive; legacy localStorage state migrates from JS.
+    fn migrate_to_v7(&self, conn: &Connection) -> Result<(), String> {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS study_cards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+                front TEXT NOT NULL,
+                back TEXT NOT NULL DEFAULT '',
+                citation TEXT NOT NULL DEFAULT '',
+                topic TEXT NOT NULL DEFAULT 'General',
+                due_at INTEGER NOT NULL DEFAULT 0,
+                interval_d REAL NOT NULL DEFAULT 0,
+                ease REAL NOT NULL DEFAULT 2.5,
+                reps INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                UNIQUE(board_id, front)
+            );
+            CREATE INDEX IF NOT EXISTS idx_study_cards_due ON study_cards(board_id, due_at);
+            CREATE TABLE IF NOT EXISTS study_topics (
+                board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+                topic TEXT NOT NULL,
+                misses INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(board_id, topic)
+            );
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn list_ink_transcriptions(&self, board_id: i64) -> Result<Vec<InkTranscription>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
@@ -967,6 +1094,158 @@ impl Db {
              corrected_text, created_at, updated_at FROM ink_transcriptions WHERE group_hash = ?1",
             params![group_hash],
             ink_from_row,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn list_study_cards(&self, board_id: i64) -> Result<Vec<StudyCard>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {STUDY_CARD_COLS} FROM study_cards WHERE board_id = ?1 ORDER BY due_at ASC, id ASC"
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![board_id], study_from_row)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Cards due at or before `now_ts` (epoch seconds), most overdue first.
+    pub fn list_due_cards(&self, board_id: i64, now_ts: i64) -> Result<Vec<StudyCard>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {STUDY_CARD_COLS} FROM study_cards WHERE board_id = ?1 AND due_at <= ?2 \
+                 ORDER BY due_at ASC, id ASC"
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![board_id, now_ts], study_from_row)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Insert cards, skipping (board, front) duplicates. Returns how many
+    /// were actually inserted (migration/backup re-runs are idempotent).
+    pub fn save_study_cards(&self, board_id: i64, cards: &[StudyCardInput]) -> Result<i64, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut inserted = 0i64;
+        for c in cards {
+            let topic = if c.topic.trim().is_empty() { "General" } else { c.topic.trim() };
+            let n = conn
+                .execute(
+                    "INSERT INTO study_cards (board_id, front, back, citation, topic, due_at, interval_d, ease, reps) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                     ON CONFLICT(board_id, front) DO NOTHING",
+                    params![
+                        board_id,
+                        c.front,
+                        c.back,
+                        c.citation,
+                        topic,
+                        c.due_at,
+                        c.interval_d,
+                        c.ease,
+                        c.reps
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            inserted += n as i64;
+        }
+        Ok(inserted)
+    }
+
+    pub fn update_study_card_schedule(
+        &self,
+        board_id: i64,
+        front: &str,
+        due_at: i64,
+        interval_d: f64,
+        ease: f64,
+        reps: i64,
+    ) -> Result<StudyCard, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute(
+                "UPDATE study_cards SET due_at = ?3, interval_d = ?4, ease = ?5, reps = ?6, \
+                 updated_at = strftime('%s','now') WHERE board_id = ?1 AND front = ?2",
+                params![board_id, front, due_at, interval_d, ease, reps],
+            )
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("no study card with that front".into());
+        }
+        conn.query_row(
+            &format!("SELECT {STUDY_CARD_COLS} FROM study_cards WHERE board_id = ?1 AND front = ?2"),
+            params![board_id, front],
+            study_from_row,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn list_study_topics(&self, board_id: i64) -> Result<Vec<StudyTopic>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT board_id, topic, misses FROM study_topics WHERE board_id = ?1 \
+                 ORDER BY misses DESC, topic ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![board_id], topic_from_row)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Bulk-set topic miss counts (legacy migration / backup import). Keeps
+    /// the larger of stored vs incoming so imports never erase local misses.
+    pub fn save_study_topics(&self, board_id: i64, topics: &[StudyTopicInput]) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        for t in topics {
+            let topic = t.topic.trim();
+            if topic.is_empty() {
+                continue;
+            }
+            conn.execute(
+                "INSERT INTO study_topics (board_id, topic, misses) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(board_id, topic) DO UPDATE SET \
+                 misses = MAX(study_topics.misses, excluded.misses)",
+                params![board_id, topic, t.misses],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn record_topic_miss(&self, board_id: i64, topic: &str) -> Result<StudyTopic, String> {
+        let topic = topic.trim();
+        if topic.is_empty() {
+            return Err("topic is empty".into());
+        }
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO study_topics (board_id, topic, misses) VALUES (?1, ?2, 1) \
+             ON CONFLICT(board_id, topic) DO UPDATE SET misses = study_topics.misses + 1",
+            params![board_id, topic],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT board_id, topic, misses FROM study_topics WHERE board_id = ?1 AND topic = ?2",
+            params![board_id, topic],
+            topic_from_row,
         )
         .map_err(|e| e.to_string())
     }
@@ -2570,5 +2849,140 @@ mod tests {
         // Permanent board delete cascades transcriptions away.
         db.delete_board(b.id).unwrap();
         assert!(db.list_ink_transcriptions(b.id).unwrap().is_empty());
+    }
+
+    fn study_input(front: &str, topic: &str, due_at: i64) -> StudyCardInput {
+        StudyCardInput {
+            front: front.to_string(),
+            back: "answer".to_string(),
+            citation: "passage".to_string(),
+            topic: topic.to_string(),
+            due_at,
+            interval_d: 0.0,
+            ease: 2.5,
+            reps: 0,
+        }
+    }
+
+    #[test]
+    fn study_cards_save_due_schedule_topics_cascade() {
+        let (db, _p) = temp_db("study");
+        let b = db.create_board("StudyBoard").unwrap();
+        // Insert two cards; re-saving the same fronts inserts nothing.
+        let n = db
+            .save_study_cards(b.id, &[study_input("Q1?", "Bio", 100), study_input("Q2?", "Chem", 9_999_999_999)])
+            .unwrap();
+        assert_eq!(n, 2);
+        let n = db.save_study_cards(b.id, &[study_input("Q1?", "Bio", 100)]).unwrap();
+        assert_eq!(n, 0, "duplicate front skipped");
+        assert_eq!(db.list_study_cards(b.id).unwrap().len(), 2);
+        // Due list: only the overdue card, most overdue first.
+        let due = db.list_due_cards(b.id, 1000).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].front, "Q1?");
+        // Schedule update moves it out of the due list.
+        let updated = db.update_study_card_schedule(b.id, "Q1?", 9_999_999_999, 6.0, 2.6, 3).unwrap();
+        assert_eq!(updated.reps, 3);
+        assert_eq!(updated.interval_d, 6.0);
+        assert!(db.list_due_cards(b.id, 1000).unwrap().is_empty());
+        assert!(db.update_study_card_schedule(b.id, "missing", 0, 0.0, 2.5, 0).is_err());
+        // Weak-topic misses accumulate; bulk save keeps the max (never erases).
+        assert_eq!(db.record_topic_miss(b.id, "Bio").unwrap().misses, 1);
+        assert_eq!(db.record_topic_miss(b.id, "Bio").unwrap().misses, 2);
+        db.save_study_topics(b.id, &[StudyTopicInput { topic: "Bio".into(), misses: 1 }]).unwrap();
+        assert_eq!(db.list_study_topics(b.id).unwrap()[0].misses, 2);
+        db.save_study_topics(b.id, &[StudyTopicInput { topic: "Bio".into(), misses: 5 }]).unwrap();
+        assert_eq!(db.list_study_topics(b.id).unwrap()[0].misses, 5);
+        // Permanent board delete cascades cards + topics away.
+        db.delete_board(b.id).unwrap();
+        assert!(db.list_study_cards(b.id).unwrap().is_empty());
+        assert!(db.list_study_topics(b.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_v6_db_adds_study_tables() {
+        let path = std::env::temp_dir().join(format!("whiteboard-test-{}-v6study.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+        let board_id;
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE boards (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                    tags TEXT NOT NULL DEFAULT '[]', deleted_at INTEGER
+                );
+                CREATE TABLE canvas_snapshots (
+                    board_id INTEGER PRIMARY KEY, json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                CREATE TABLE notes (
+                    board_id INTEGER PRIMARY KEY, content TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                CREATE VIRTUAL TABLE search_fts USING fts5(
+                    board_id UNINDEXED, board_name, note_text, tokenize='porter'
+                );
+                CREATE TABLE board_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, board_id INTEGER NOT NULL,
+                    canvas_json TEXT NOT NULL DEFAULT '', note_text TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT 'auto',
+                    canvas_z BLOB, note_z BLOB, canvas_len INTEGER, note_len INTEGER
+                );
+                CREATE TABLE images (
+                    hash TEXT PRIMARY KEY, mime TEXT NOT NULL, data BLOB NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                CREATE TABLE board_links (
+                    source_id INTEGER NOT NULL, target_id INTEGER,
+                    raw_name TEXT NOT NULL, PRIMARY KEY (source_id, raw_name)
+                );
+                CREATE TABLE chat_conversations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, board_id INTEGER NOT NULL,
+                    title TEXT NOT NULL DEFAULT 'New chat', mode TEXT NOT NULL DEFAULT 'do',
+                    skill_id TEXT, apply_mode TEXT NOT NULL DEFAULT 'ask',
+                    summary TEXT, summary_upto_msg_id INTEGER,
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                CREATE TABLE chat_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER NOT NULL,
+                    role TEXT NOT NULL, content TEXT NOT NULL DEFAULT '',
+                    meta_json TEXT, badge TEXT,
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                CREATE TABLE ink_transcriptions (
+                    group_hash TEXT PRIMARY KEY, board_id INTEGER NOT NULL,
+                    strokes_hash TEXT NOT NULL, text TEXT NOT NULL, latex TEXT,
+                    confidence REAL, corrected_text TEXT,
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                );
+                PRAGMA user_version = 6;
+                "#,
+            )
+            .unwrap();
+            conn.execute("INSERT INTO boards (name) VALUES ('V6Board')", []).unwrap();
+            board_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO notes (board_id, content) VALUES (?1, 'keep me')",
+                params![board_id],
+            )
+            .unwrap();
+        }
+        let db = Db::new(path.clone()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION, "v6 db migrated through v7 to current schema");
+        drop(conn);
+        let n = db.save_study_cards(board_id, &[study_input("Q?", "T", 0)]).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(db.list_study_cards(board_id).unwrap().len(), 1);
+        db.delete_board(board_id).unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

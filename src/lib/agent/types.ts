@@ -154,7 +154,32 @@ export type SkillContext = {
   /** Handwriting transcriptions on this board (Stage 5 math gate; math skill only).
    *  `confirmed` = user-corrected, or read with high confidence and no LaTeX ambiguity. */
   inkSteps?: { text: string; confirmed: boolean }[];
+  /** DB-backed study cards/topics for this board (Stage 6; study skill only).
+   *  Absent in unit tests → the skill falls back to legacy localStorage state. */
+  studyCards?: StudyCardData[];
+  studyTopics?: StudyTopicData[];
+  /** Epoch-seconds clock override for study scheduling (tests). */
+  studyNowTs?: number;
+  saveStudyCards?: (cards: StudyCardData[]) => Promise<void>;
+  saveStudyTopics?: (topics: StudyTopicData[]) => Promise<void>;
+  recordStudyMiss?: (topic: string) => Promise<void>;
+  /** All boards' note texts for offline research synthesis (Stage 6; research skill only). */
+  researchSources?: { boardId: number; boardName: string; note: string }[];
 };
+
+/** One spaced-repetition card as the study skill moves it around (Stage 6). */
+export type StudyCardData = {
+  front: string;
+  back: string;
+  citation: string;
+  topic: string;
+  due_at: number;
+  interval_d: number;
+  ease: number;
+  reps: number;
+};
+
+export type StudyTopicData = { topic: string; misses: number };
 
 export type SkillResult = {
   /** The proposed change (may be empty for check/explain/practice modes). */

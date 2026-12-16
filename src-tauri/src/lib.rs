@@ -494,6 +494,23 @@ fn save_ink_transcription(state: tauri::State<'_, SharedDb>, group_hash: String,
 fn correct_ink_transcription(state: tauri::State<'_, SharedDb>, group_hash: String, corrected_text: String) -> Result<db::InkTranscription, String> {
     with_db(&state, |d| d.correct_ink_transcription(&group_hash, &corrected_text))
 }
+// --- Study cards (v7, Stage 6) ---
+#[tauri::command]
+fn get_study_cards(state: tauri::State<'_, SharedDb>, board_id: i64) -> Result<Vec<db::StudyCard>, String> { with_db(&state, |d| d.list_study_cards(board_id)) }
+#[tauri::command]
+fn get_due_cards(state: tauri::State<'_, SharedDb>, board_id: i64, now_ts: i64) -> Result<Vec<db::StudyCard>, String> { with_db(&state, |d| d.list_due_cards(board_id, now_ts)) }
+#[tauri::command]
+fn save_study_cards(state: tauri::State<'_, SharedDb>, board_id: i64, cards: Vec<db::StudyCardInput>) -> Result<i64, String> { with_db(&state, |d| d.save_study_cards(board_id, &cards)) }
+#[tauri::command]
+fn update_study_card_schedule(state: tauri::State<'_, SharedDb>, board_id: i64, front: String, due_at: i64, interval_d: f64, ease: f64, reps: i64) -> Result<db::StudyCard, String> {
+    with_db(&state, |d| d.update_study_card_schedule(board_id, &front, due_at, interval_d, ease, reps))
+}
+#[tauri::command]
+fn get_study_topics(state: tauri::State<'_, SharedDb>, board_id: i64) -> Result<Vec<db::StudyTopic>, String> { with_db(&state, |d| d.list_study_topics(board_id)) }
+#[tauri::command]
+fn save_study_topics(state: tauri::State<'_, SharedDb>, board_id: i64, topics: Vec<db::StudyTopicInput>) -> Result<(), String> { with_db(&state, |d| d.save_study_topics(board_id, &topics)) }
+#[tauri::command]
+fn record_topic_miss(state: tauri::State<'_, SharedDb>, board_id: i64, topic: String) -> Result<db::StudyTopic, String> { with_db(&state, |d| d.record_topic_miss(board_id, &topic)) }
 #[tauri::command]
 fn delete_conversation(state: tauri::State<'_, SharedDb>, id: i64) -> Result<(), String> { with_db(&state, |d| d.delete_conversation(id)) }
 #[tauri::command]
@@ -1448,7 +1465,9 @@ pub fn run() {
             list_conversations, create_conversation, get_messages, append_message,
             update_conversation, set_conversation_summary, update_message_meta,
             clear_conversation_history, delete_conversation,
-            get_ink_transcriptions, save_ink_transcription, correct_ink_transcription
+            get_ink_transcriptions, save_ink_transcription, correct_ink_transcription,
+            get_study_cards, get_due_cards, save_study_cards, update_study_card_schedule,
+            get_study_topics, save_study_topics, record_topic_miss
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,10 +1,11 @@
 /**
- * Skills eval runner (Stage 5): executes qa/skills_eval.json (10 cases per
- * built-in skill) against the real skill implementations with a FakeLLM
- * (canned/sequence responses) and a FakeSandbox (canned results) — no live
- * model, no network, no Worker. Expectations: exact badge, optional
- * repairs count, no-change on hard failures, and substring checks on the
- * proposed note / message / badge evidence. Results feed qa/SKILLS_EVAL.md.
+ * Skills eval runner (Stage 5; Stage 6 adds slides/research): executes
+ * qa/skills_eval.json (10 cases per built-in skill) against the real skill
+ * implementations with a FakeLLM (canned/sequence responses) and a
+ * FakeSandbox (canned results) — no live model, no network, no Worker.
+ * Expectations: exact badge, optional repairs count, no-change on hard
+ * failures, and substring checks on the proposed note / message / badge
+ * evidence. Results feed qa/SKILLS_EVAL.md.
  */
 import { beforeEach, describe, expect, it } from "vitest";
 // @ts-expect-error node builtins used only to read the eval JSON in tests; @types/node is not installed
@@ -17,6 +18,8 @@ import { createDataSkill } from "../skills/data";
 import { createStudySkill } from "../skills/study";
 import { createCodeSkill } from "../skills/code";
 import { createCanvasSkill } from "../skills/canvas";
+import { createSlidesSkill } from "../skills/slides";
+import { createResearchSkill } from "../skills/research";
 import type { Mode, Skill, SkillRunInput } from "../types";
 
 type SandboxResult = { ok: boolean; output: string; timedOut: boolean; error?: string };
@@ -29,6 +32,7 @@ type EvalCase = {
   canvasText?: string;
   selection?: string | null;
   boardId?: number;
+  sources?: { boardId: number; boardName: string; note: string }[];
   llmResponse?: string;
   llmSequence?: string[];
   sandbox?: SandboxResult;
@@ -86,6 +90,8 @@ function skillFor(c: EvalCase): Skill {
     case "study": return createStudySkill();
     case "code": return createCodeSkill({ llm: fakeLlm(c), sandbox: fakeSandbox(c) });
     case "canvas": return createCanvasSkill();
+    case "slides": return createSlidesSkill();
+    case "research": return createResearchSkill();
     default: throw new Error(`unknown skill in eval case ${c.id}: ${c.skill}`);
   }
 }
@@ -101,6 +107,7 @@ async function runCase(c: EvalCase) {
       canvasText: c.canvasText ?? "",
       selection: c.selection ?? null,
       boardNames: [],
+      researchSources: c.sources,
     },
     boardId: c.boardId ?? 1,
     llm: fakeLlm(c),
@@ -113,9 +120,9 @@ describe("skills eval set shape", () => {
   it("has exactly 10 cases per built-in skill", () => {
     const counts = new Map<string, number>();
     for (const c of cases) counts.set(c.skill, (counts.get(c.skill) ?? 0) + 1);
-    expect([...counts.keys()].sort()).toEqual(["canvas", "code", "data", "math", "study", "writing"]);
+    expect([...counts.keys()].sort()).toEqual(["canvas", "code", "data", "math", "research", "slides", "study", "writing"]);
     for (const [skill, n] of counts) expect(n, skill).toBe(10);
-    expect(cases.length).toBe(60);
+    expect(cases.length).toBe(80);
   });
 });
 

@@ -4,7 +4,7 @@ import "@excalidraw/excalidraw/index.css";
 import NotePreview from "@/components/NotePreview";
 import { toggleCheckbox } from "@/lib/markdown";
 import { useBoardStore } from "@/store/useBoardStore";
-import { api, type BoardLinks, type InkTranscription, type NoteText, type SearchHit } from "@/lib/api";
+import { api, type BoardLinks, type InkTranscription, type NoteText, type SearchHit, type StudyCard, type StudyTopic } from "@/lib/api";
 import { clusterElements, generateFlowchart, rewriteNote, summarizeText, type CanvasTextItem } from "@/lib/aiActions";
 import {
   applyStrokeWidthToElements,
@@ -87,6 +87,7 @@ import {
   type Backup,
   type BackupBoard,
   type BackupChat,
+  type BackupStudy,
 } from "@/lib/backup";
 import { isChatChord, isHelpChord, isQuickCaptureChord } from "@/lib/shortcuts";
 import { darkClassFor, normalizeTheme, resolveTheme, type ResolvedTheme, type ThemeSetting } from "@/lib/theme";
@@ -98,6 +99,7 @@ import { writeFile, writeTextFile } from "@tauri-apps/plugin-fs";
 import { downloadDir, join } from "@tauri-apps/api/path";
 import { llmComplete, llmCompleteText, llmModelInfo } from "@/lib/aiClient";
 import { createAgent } from "@/lib/agent";
+import { clearStudy, legacyStateToDb, loadStudy } from "@/lib/agent/skills/study";
 import { hasDrawIntent } from "@/lib/agent/router";
 import { createCodeSandbox } from "@/lib/agent/codeSandbox";
 import { analyzeContinue, continuePrompt } from "@/lib/agent/continue";
@@ -390,6 +392,37 @@ export default function App() {
               r.corrected_text != null ||
               !(((r.confidence != null && r.confidence < 0.85) || !!r.latex)),
           })),
+        };
+      }
+      // Stage 6: the study skill reads/writes DB v7 cards; legacy
+      // localStorage state migrates one-time while the DB is still empty.
+      if (skill.id === "study") {
+        const nowTs = Math.floor(Date.now() / 1000);
+        let cards = await api.listStudyCards(activeId).catch(() => [] as StudyCard[]);
+        const legacy = loadStudy(activeId);
+        if (legacy && cards.length === 0) {
+          const migrated = legacyStateToDb(legacy, nowTs);
+          await api.saveStudyCards(activeId, migrated.cards).catch(() => undefined);
+          if (migrated.topics.length) await api.saveStudyTopics(activeId, migrated.topics).catch(() => undefined);
+          clearStudy(activeId);
+          cards = await api.listStudyCards(activeId).catch(() => cards);
+        }
+        const topics = await api.getStudyTopics(activeId).catch(() => [] as StudyTopic[]);
+        skillContext = {
+          ...skillContext,
+          studyCards: cards,
+          studyTopics: topics.map((t) => ({ topic: t.topic, misses: t.misses })),
+          saveStudyCards: async (cs) => { await api.saveStudyCards(activeId, cs); },
+          saveStudyTopics: async (ts) => { await api.saveStudyTopics(activeId, ts); },
+          recordStudyMiss: async (t) => { await api.recordTopicMiss(activeId, t); },
+        };
+      }
+      // Stage 6: the research skill synthesizes across all boards' notes.
+      if (skill.id === "research") {
+        const texts = await api.listNoteTexts().catch(() => [] as NoteText[]);
+        skillContext = {
+          ...skillContext,
+          researchSources: texts.map((t) => ({ boardId: t.board_id, boardName: t.name, note: t.content })),
         };
       }
       const input = {
@@ -1216,7 +1249,28 @@ export default function App() {
         });
       }
     }
-    return buildBackup(out, new Date().toISOString(), loadStoredSkills(), chats);
+    const study: BackupStudy[] = [];
+    for (const b of boards) {
+      const cards = await api.listStudyCards(b.id).catch(() => [] as StudyCard[]);
+      const topics = await api.getStudyTopics(b.id).catch(() => [] as StudyTopic[]);
+      if (cards.length || topics.length) {
+        study.push({
+          board_name: b.name,
+          cards: cards.map((c) => ({
+            front: c.front,
+            back: c.back,
+            citation: c.citation,
+            topic: c.topic,
+            due_at: c.due_at,
+            interval_d: c.interval_d,
+            ease: c.ease,
+            reps: c.reps,
+          })),
+          topics: topics.map((t) => ({ topic: t.topic, misses: t.misses })),
+        });
+      }
+    }
+    return buildBackup(out, new Date().toISOString(), loadStoredSkills(), chats, study);
   }, [boards, flushPending]);
 
   const exportBackupJson = useCallback(async () => {
@@ -1289,6 +1343,15 @@ export default function App() {
         }
         chatCount += 1;
       }
+      // v2 study (Stage 6): recreate cards/topics on the imported board copies.
+      let studyCount = 0;
+      for (const s of backup.study ?? []) {
+        const bid = idByName.get(s.board_name);
+        if (bid == null) continue;
+        if (s.cards.length) await api.saveStudyCards(bid, s.cards).catch(() => undefined);
+        if (s.topics.length) await api.saveStudyTopics(bid, s.topics).catch(() => undefined);
+        studyCount += 1;
+      }
       const skillCount = backup.skills?.length ?? 0;
       if (skillCount) {
         mergeStoredSkills(backup.skills as any);
@@ -1296,7 +1359,7 @@ export default function App() {
       }
       await load();
       await refreshNotesMeta();
-      setBackupMsg(`Imported ${backup.boards.length} board(s)${skillCount ? ` and ${skillCount} custom skill(s)` : ""}${chatCount ? ` and ${chatCount} chat(s)` : ""}.`);
+      setBackupMsg(`Imported ${backup.boards.length} board(s)${skillCount ? ` and ${skillCount} custom skill(s)` : ""}${chatCount ? ` and ${chatCount} chat(s)` : ""}${studyCount ? ` and study data for ${studyCount} board(s)` : ""}.`);
     },
     [flushPending, load, refreshNotesMeta],
   );

@@ -46,6 +46,27 @@ export type BackupChat = {
   messages: BackupChatMessage[];
 };
 
+/** One spaced-repetition card in a v2 backup (Stage 6; additive). */
+export type BackupStudyCard = {
+  front: string;
+  back: string;
+  citation: string;
+  topic: string;
+  due_at: number;
+  interval_d: number;
+  ease: number;
+  reps: number;
+};
+
+export type BackupStudyTopic = { topic: string; misses: number };
+
+/** Study cards + weak topics per board (v2, Stage 6), matched by board name. */
+export type BackupStudy = {
+  board_name: string;
+  cards: BackupStudyCard[];
+  topics: BackupStudyTopic[];
+};
+
 export type Backup = {
   app: "whiteboard";
   /** v1: boards+skills. v2 (AI Co-Pilot v2 Stage 2): additive `chats`. v1 files still parse. */
@@ -56,6 +77,8 @@ export type Backup = {
   skills?: BackupSkill[];
   /** Chat conversations per board (v2) — additive; absent in v1 files. */
   chats?: BackupChat[];
+  /** Study cards/topics per board (v2, Stage 6) — additive; absent in older files. */
+  study?: BackupStudy[];
 };
 
 const BackupBoardSchema = z.object({
@@ -101,6 +124,23 @@ const BackupChatSchema = z.object({
   messages: z.array(BackupChatMessageSchema).default([]),
 });
 
+const BackupStudyCardSchema = z.object({
+  front: z.string(),
+  back: z.string().default(""),
+  citation: z.string().default(""),
+  topic: z.string().default("General"),
+  due_at: z.number().default(0),
+  interval_d: z.number().default(0),
+  ease: z.number().default(2.5),
+  reps: z.number().default(0),
+});
+
+const BackupStudySchema = z.object({
+  board_name: z.string(),
+  cards: z.array(BackupStudyCardSchema).default([]),
+  topics: z.array(z.object({ topic: z.string(), misses: z.number().default(0) })).default([]),
+});
+
 const BackupSchema = z.object({
   app: z.literal("whiteboard"),
   version: z.union([z.literal(1), z.literal(2)]),
@@ -108,10 +148,11 @@ const BackupSchema = z.object({
   boards: z.array(BackupBoardSchema),
   skills: z.array(BackupSkillSchema).default([]),
   chats: z.array(BackupChatSchema).default([]),
+  study: z.array(BackupStudySchema).default([]),
 });
 
-export function buildBackup(boards: BackupBoard[], exportedAt = new Date().toISOString(), skills: BackupSkill[] = [], chats: BackupChat[] = []): Backup {
-  return { app: "whiteboard", version: 2, exported_at: exportedAt, boards, skills, chats };
+export function buildBackup(boards: BackupBoard[], exportedAt = new Date().toISOString(), skills: BackupSkill[] = [], chats: BackupChat[] = [], study: BackupStudy[] = []): Backup {
+  return { app: "whiteboard", version: 2, exported_at: exportedAt, boards, skills, chats, study };
 }
 
 export function serializeBackup(backup: Backup): string {
