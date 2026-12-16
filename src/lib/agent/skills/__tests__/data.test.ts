@@ -23,6 +23,16 @@ describe("parseNumberList", () => {
     expect(parseNumberList("10, 20, 30")).toEqual([10, 20, 30]);
     expect(parseNumberList("5\n6\n7")).toEqual([5, 6, 7]);
   });
+
+  it("keeps the first number after a label colon (Stage 7 false-VERIFIED regression)", () => {
+    expect(parseNumberList("Measurements: 2, 4, 9")).toEqual([2, 4, 9]);
+    expect(parseNumberList("Measurements: 2, 4, 9.")).toEqual([2, 4, 9]);
+  });
+
+  it("handles bullet lists", () => {
+    expect(parseNumberList("- 2\n- 4\n- 9")).toEqual([2, 4, 9]);
+    expect(parseNumberList("* 2, 4, 9")).toEqual([2, 4, 9]);
+  });
 });
 
 function inputFor(message: string, note: string): SkillRunInput {
@@ -67,5 +77,15 @@ describe("data skill", () => {
     const v = await skill.verifier(inp, r);
     expect(v.badge).toBe("VERIFIED");
     expect(v.badgeEvidence.join(" ")).toContain("independent");
+  });
+
+  it("labelled list: verifier confirms full-set average (Stage 7 regression)", async () => {
+    const skill = createDataSkill();
+    const inp = inputFor("average the numbers", "Measurements: 2, 4, 9");
+    const r = await skill.run(inp);
+    expect(r.change?.note).toContain("Average | 5.00");
+    if (!skill.verifier) throw new Error("no verifier");
+    const v = await skill.verifier(inp, r);
+    expect(v.badge).toBe("VERIFIED");
   });
 });

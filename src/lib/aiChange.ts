@@ -97,6 +97,13 @@ export function summarizeChange(
 
 export type ChangeClass = { additive: boolean; reasons: string[] };
 
+export type ApplyMode = "ask" | "auto";
+
+/** Auto-apply only in auto mode with an additive change; destructive always asks. */
+export function decideApply(mode: ApplyMode, cls: ChangeClass): "apply" | "ask" {
+  return mode === "auto" && cls.additive ? "apply" : "ask";
+}
+
 /**
  * Additive-vs-destructive classification (AI Co-Pilot v2 Stage 2): a change
  * may auto-apply only when it introduces exclusively NEW element ids

@@ -23,7 +23,7 @@ import {
   type StoredProposal,
   type UiMessage,
 } from "@/lib/chatState";
-import type { ChangeClass, ProposedChange } from "@/lib/aiChange";
+import { decideApply, type ChangeClass, type ProposedChange } from "@/lib/aiChange";
 import { ALL_MODES, badgeColor, badgeLabel, badgeReason, modeLabel, type Badge, type Mode } from "@/lib/agent/types";
 import { confirmAsync } from "@/lib/confirm";
 import { SkillChip } from "@/components/SkillsBar";
@@ -461,7 +461,7 @@ export default function AiChatPanel(props: Props) {
                 };
                 if (applyMode === "auto" && outcome?.change) {
                   const cls = classifyChange(rawChange);
-                  if (cls.additive) {
+                  if (decideApply(applyMode, cls) === "apply") {
                     await applyChange(rawChange);
                     proposal.status = "auto-applied";
                   } else {
@@ -524,7 +524,7 @@ export default function AiChatPanel(props: Props) {
               };
               if (applyMode === "auto") {
                 const cls = classifyChange(outcome.change);
-                if (cls.additive) {
+                if (decideApply(applyMode, cls) === "apply") {
                   await applyChange(outcome.change);
                   proposal.status = "auto-applied";
                 } else {

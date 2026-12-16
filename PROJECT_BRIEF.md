@@ -47,7 +47,7 @@ one model. Multi-user, sync, and collaboration are **not** present in any form.
 | Bundled sidecar | `llama-server` stub exe 10,240 bytes + 30 DLLs totalling 62,869,504 bytes (in `resources/`) |
 | Model (downloaded at runtime, not bundled) | Ternary-Bonsai-2.5-27B Q2_0 7,673,194,848 bytes + mmproj-Q8_0 629,246,976 bytes on user disk (active model `bonsai-25-27b`) |
 | Feature checklist | 29/30 DONE, 1 BLOCKED (voice notes); Skills rows 31–38 DONE (unit-verified; Math path also LIVE-verified) — see §6 / `FEATURES.md` |
-| Tests | 448 frontend (38 files) + 58 Rust, all passing; clippy clean (AI Co-Pilot v2 Stage 6, 2026-12-16). |
+| Tests | 458 frontend (39 files) + 64 Rust, all passing; clippy clean (AI Co-Pilot v2 Stage 7, 2026-12-16). |
 
 ---
 
@@ -747,8 +747,8 @@ with quoted `badgeEvidence`.
 
 | Suite | Count | Covers | Command |
 |---|---|---|---|
-| Frontend (vitest, `src/lib/__tests__/` + `src/lib/agent/__tests__/` + `skills/__tests__/`, node env) | **207 tests / 25 files, PASS** (re-run 2026-12-16) | Pre-Skills lib suites (aiActions, aiChange, ask, backup, backlinks, canvasElements, exportBoard, markdown, perf, schemas, shortcuts, theme, jsonText) + agent suites: router (incl. Stage-0 mode-alias/draw-intent regression), orchestrator, continue, custom-skill round-trip, math/writing/data/study/code/canvas skills (incl. 2 canvas-vision tests: check-mode screenshot description, do-mode prefers the image callback), `stage0` regression (Auto flowchart → canvas, writing JSON guard), and `skillsEval` (61 tests executing `qa/skills_eval.json`: 10 cases/skill × 6 builtins with FakeLLM/FakeSandbox) | `npm test` |
-| Rust (`cargo test`) | **37 tests, PASS** (re-run 2026-12-15) | As previously inventoried (db/enc/llm_sidecar/model_manager/settings/lib) — count grew since the earlier audit; +1 `normalized_theme` test in the UI-restyling round | `cargo test --manifest-path src-tauri\Cargo.toml` |
+| Frontend (vitest, `src/lib/__tests__/` + `src/lib/agent/__tests__/` + `skills/__tests__/`, node env) | **458 tests / 39 files, PASS** (re-run 2026-12-16) | Pre-Skills lib suites + agent suites: router, orchestrator, continue, custom-skill round-trip, math/writing/data/study/code/canvas skills (incl. canvas-vision tests), `stage0` regression, `skillsEval` (80 tests: 10 cases/skill × 8 builtins with FakeLLM/FakeSandbox), **Stage 7 deterministic** (tool-arg retry, tile-budget, UNTRUSTED wrap, decideApply matrix, handwriting reuse, 10 tests) | `npm test` |
+| Rust (`cargo test`) | **64 tests, PASS** (re-run 2026-12-16) | As previously inventoried — count grew: +1 `normalized_theme` test (UI round), +13 GGUF fixtures + `preflight_switch` tests (Stage 7) | `cargo test --manifest-path src-tauri\Cargo.toml` |
 | Lint | **PASS** (2026-12-15) | `eslint src && tsc --noEmit` (strict TS). Note: `npm run build` also typechecks tests — the eval test uses `@ts-expect-error` shims for `node:fs` because `@types/node` is not installed | `npm run lint` |
 | Clippy | **PASS** (2026-12-15, exit 0) | `cargo clippy -- -D warnings` clean on the current tree/toolchain (the 4 style warnings recorded at audit time no longer occur) | `cargo clippy --manifest-path src-tauri\Cargo.toml --all-targets -- -D warnings` |
 

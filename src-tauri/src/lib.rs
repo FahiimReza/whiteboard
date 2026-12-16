@@ -349,18 +349,11 @@ fn restart_sidecar(app: &AppHandle, settings: &settings::Settings) -> Result<(),
     }
 }
 
-/// Transactional model switch (Stage 1): verify the candidate (GGUF compat
-/// + SHA when known), spawn it on a fresh port, wait until healthy — only
-///   then commit `active_model` and swap it in. Any failure leaves the
-///   previous model, settings, and running sidecar untouched.
-fn switch_model_transactional(app: &AppHandle, id: &str) -> Result<settings::Settings, String> {
-    let dir = resolve_data_dir(app)?;
-    let entry = model_store::load_or_migrate(&dir)
-        .get(id)
-        .cloned()
-        .ok_or_else(|| format!("unknown model id: {id}"))?;
+/// Pure preflight for a model switch (Stage 7): resolve the entry's main file, require it present, verify SHA-256 when recorded, and require GGUF compatibility with the bundled engine.
+/// Returns the model path to spawn; anything failing here must leave the running sidecar untouched.
+fn preflight_switch(dir: &std::path::Path, entry: &model_store::ModelEntry) -> Result<std::path::PathBuf, String> {
     let main_file = entry.main_file().cloned().ok_or("model entry has no files")?;
-    let model = model_store::file_abs(&dir, &main_file);
+    let model = model_store::file_abs(dir, &main_file);
     if !model.is_file() {
         return Err("model-not-downloaded: download this model first, then switch to it.".to_string());
     }
@@ -373,6 +366,20 @@ fn switch_model_transactional(app: &AppHandle, id: &str) -> Result<settings::Set
     if !verdict.compatible {
         return Err(verdict.reason);
     }
+    Ok(model)
+}
+
+/// Transactional model switch (Stage 1): verify the candidate (GGUF compat
+/// + SHA when known), spawn it on a fresh port, wait until healthy — only
+///   then commit `active_model` and swap it in. Any failure leaves the
+///   previous model, settings, and running sidecar untouched.
+fn switch_model_transactional(app: &AppHandle, id: &str) -> Result<settings::Settings, String> {
+    let dir = resolve_data_dir(app)?;
+    let entry = model_store::load_or_migrate(&dir)
+        .get(id)
+        .cloned()
+        .ok_or_else(|| format!("unknown model id: {id}"))?;
+    let model = preflight_switch(&dir, &entry)?;
 
     let global = settings::load(&dir);
     let eff = effective_settings(&global, Some(&entry));
@@ -1513,6 +1520,86 @@ mod tests {
         assert_eq!(encrypted_db_path(&dir), Some(enc_path.clone()));
         std::fs::remove_file(&enc_path).unwrap();
         assert_eq!(encrypted_db_path(&dir), Some(bak_path), "missing live copy falls back to .bak");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn preflight_entry(sha256: Option<String>) -> model_store::ModelEntry {
+        model_store::ModelEntry {
+            id: "test-model".to_string(),
+            name: "Test".to_string(),
+            description: String::new(),
+            source: model_store::RegSource { kind: "local".to_string(), repo: None, url: None },
+            files: vec![model_store::RegFile {
+                path: "test.gguf".to_string(),
+                role: "model".to_string(),
+                size: 0,
+                sha256,
+                url: None,
+            }],
+            license: None,
+            ctx: None,
+            capabilities: Default::default(),
+            settings: Default::default(),
+            last_used: None,
+            last_test: None,
+        }
+    }
+
+    fn preflight_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("wb-preflight-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        dir
+    }
+
+    fn write_synth_gguf(dir: &std::path::Path) {
+        use std::io::Write;
+        let path = dir.join("models").join("test.gguf");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(b"GGUF").unwrap();
+        f.write_all(&3u32.to_le_bytes()).unwrap();
+        f.write_all(&1u64.to_le_bytes()).unwrap();
+        f.write_all(&0u64.to_le_bytes()).unwrap();
+        f.write_all(&1u64.to_le_bytes()).unwrap();
+        f.write_all(b"a").unwrap();
+        f.write_all(&0u32.to_le_bytes()).unwrap();
+        f.write_all(&42u32.to_le_bytes()).unwrap();
+        f.write_all(&0u64.to_le_bytes()).unwrap();
+    }
+
+    #[test]
+    fn preflight_missing_file_is_model_not_downloaded() {
+        let dir = preflight_dir("missing");
+        let err = preflight_switch(&dir, &preflight_entry(None)).unwrap_err();
+        assert!(err.starts_with("model-not-downloaded"), "err: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preflight_corrupt_gguf_is_rejected() {
+        let dir = preflight_dir("corrupt");
+        std::fs::write(dir.join("models").join("test.gguf"), b"NOPE not a gguf").unwrap();
+        let err = preflight_switch(&dir, &preflight_entry(None)).unwrap_err();
+        assert!(err.contains("GGUF"), "err: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preflight_wrong_sha_is_rejected() {
+        let dir = preflight_dir("sha");
+        write_synth_gguf(&dir);
+        let wrong = "0".repeat(64);
+        let err = preflight_switch(&dir, &preflight_entry(Some(wrong))).unwrap_err();
+        assert!(err.contains("SHA-256"), "err: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preflight_valid_synthetic_gguf_passes() {
+        let dir = preflight_dir("ok");
+        write_synth_gguf(&dir);
+        let model = preflight_switch(&dir, &preflight_entry(None)).unwrap();
+        assert_eq!(model, dir.join("models").join("test.gguf"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

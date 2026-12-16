@@ -426,4 +426,27 @@ mod tests {
         assert!(!v.compatible);
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn empty_file_is_rejected() {
+        let d = temp_dir("empty");
+        let p = d.join("empty.gguf");
+        std::fs::write(&p, []).unwrap();
+        let v = check_compatible(&p);
+        assert!(!v.compatible);
+        assert!(v.reason.contains("not a readable GGUF"), "reason: {}", v.reason);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn truncated_valid_magic_is_rejected_without_panic() {
+        let d = temp_dir("trunc");
+        let p = write_gguf(&d, "trunc.gguf", &[42], &["a"], b"GGUF");
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_len(14).unwrap();
+        let v = check_compatible(&p);
+        assert!(!v.compatible);
+        assert!(v.reason.contains("not a readable GGUF"), "reason: {}", v.reason);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

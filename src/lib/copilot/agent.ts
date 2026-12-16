@@ -91,6 +91,11 @@ function summarizeArgs(args: Record<string, unknown>): string {
   return s.length > 120 ? s.slice(0, 120) + "…" : s;
 }
 
+function delimitedToolResult(tool: string, text: string): string {
+  if (text.trimStart().startsWith("<<<UNTRUSTED_DATA")) return text;
+  return `<<<UNTRUSTED_DATA tool:${tool} result>>>\n${text}\n<<<END_UNTRUSTED_DATA>>>`;
+}
+
 export async function runAgentTurn(
   userRequest: string,
   history: { role: "user" | "assistant"; content: string }[],
@@ -195,7 +200,7 @@ export async function runAgentTurn(
     try {
       const result = await executeTool(call.tool, call.args, ctx, exec);
       steps.push({ tool: call.tool, argsSummary: summarizeArgs(call.args), resultSummary: result.text.slice(0, 300), image: result.image });
-      transcript += `\n[tool:${call.tool}] ${result.text}`;
+      transcript += `\n[tool:${call.tool}] ${delimitedToolResult(call.tool, result.text)}`;
       if (result.tiles != null && result.tiles > 1) {
         transcript += `\n[note] ${result.tiles} image tiles were captured for this scope.`;
       }

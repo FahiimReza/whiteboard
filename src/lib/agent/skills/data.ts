@@ -13,7 +13,7 @@ import type { Badge, Skill, SkillRunInput, SkillResult } from "@/lib/agent/types
 const NUMBER = /^-?[0-9]+(\.[0-9]+)?$/;
 
 function toNum(cell: string): number | null {
-  const c = cell.trim().replace(/[,$€£¥%]/g, "");
+  const c = cell.trim().replace(/[,$€£¥%]/g, "").replace(/\.$/, "");
   if (!NUMBER.test(c)) return null;
   const n = Number(c);
   return Number.isFinite(n) ? n : null;
@@ -35,9 +35,16 @@ export function parseTable(text: string): string[][] {
 /** Parse a simple list of numbers, one per line or comma separated. */
 export function parseNumberList(text: string): number[] {
   const out: number[] = [];
-  for (const raw of text.split(/[,\n]/)) {
-    const n = toNum(raw);
-    if (n != null) out.push(n);
+  for (const rawLine of text.split("\n")) {
+    // Strip list bullet markers ("- 2", "* 3").
+    const line = rawLine.trim().replace(/^[-*•]\s+/, "");
+    // "Measurements: 2, 4, 9" — the numbers live after the label colon.
+    const colon = line.lastIndexOf(":");
+    const segment = colon >= 0 && /\d/.test(line.slice(colon + 1)) ? line.slice(colon + 1) : line;
+    for (const raw of segment.split(",")) {
+      const n = toNum(raw);
+      if (n != null) out.push(n);
+    }
   }
   return out;
 }
