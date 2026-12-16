@@ -40,6 +40,16 @@ export type SkillRunOutcome = {
   change?: ProposedChange;
 };
 
+/** What App's Stage 3 copilot agent turn returns to the panel. */
+export type CopilotRunOutcome = {
+  text: string;
+  toolActivity: string[];
+  stoppedReason: "final" | "max-steps" | "loop" | "cancelled" | "error";
+  repairs: number;
+  summary: string | null;
+  outcome: SkillRunOutcome | null;
+};
+
 export type CanvasItemRef = { id: string; label: string; kind: string };
 
 type Props = {
@@ -49,6 +59,12 @@ type Props = {
   getCanvasItems: () => CanvasItemRef[];
   skillOptions: { id: string; name: string }[];
   runSkill: (message: string, skillId: string | null, mode: Mode) => Promise<SkillRunOutcome | null>;
+  runCopilot?: (
+    message: string,
+    history: { role: "user" | "assistant"; content: string }[],
+    signal: AbortSignal,
+    onTool: (label: string) => void,
+  ) => Promise<CopilotRunOutcome>;
   classifyChange: (change: ProposedChange) => ChangeClass;
   applyChange: (change: ProposedChange) => Promise<void>;
   undoLastAi: () => void;
@@ -57,6 +73,7 @@ type Props = {
 };
 
 const SUGGESTIONS = [
+  "What's on my canvas?",
   "Explain the note on this board",
   "Quiz me on this board",
   "Create a flowchart of the main idea",
@@ -100,7 +117,7 @@ function attachedContextText(meta: MessageMeta): string {
 }
 
 export default function AiChatPanel(props: Props) {
-  const { boardId, boardNames, getContext, getCanvasItems, skillOptions, runSkill, classifyChange, applyChange, undoLastAi, canUndoAi, focusToken } = props;
+  const { boardId, boardNames, getContext, getCanvasItems, skillOptions, runSkill, runCopilot, classifyChange, applyChange, undoLastAi, canUndoAi, focusToken } = props;
   const [convs, setConvs] = useState<ChatConversation[]>([]);
   const [activeConv, setActiveConv] = useState<ChatConversation | null>(null);
   const [messages, dispatch] = useReducer(chatReducer, [] as UiMessage[]);
@@ -109,6 +126,8 @@ export default function AiChatPanel(props: Props) {
   const [applyMode, setApplyMode] = useState<"ask" | "auto">("ask");
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
+  const [copilotBusy, setCopilotBusy] = useState(false);
+  const [liveChips, setLiveChips] = useState<string[]>([]);
   const [streamKey, setStreamKey] = useState<string | null>(null);
   const [reasoningDraft, setReasoningDraft] = useState("");
   const [images, setImages] = useState<string[]>([]);
@@ -388,7 +407,90 @@ export default function AiChatPanel(props: Props) {
         busyRef.current = true;
 
         const effectiveSkill = skillId;
-        if (effectiveSkill === "general") {
+        if (effectiveSkill === null && runCopilot) {
+          // Stage 3: Auto goes through the bounded agent loop (perception
+          // tools + skill delegation). Explicit skill chips keep the
+          // direct skill path; General keeps plain streaming.
+          const ctrl = new AbortController();
+          abortRef.current = ctrl;
+          setCopilotBusy(true);
+          setLiveChips([]);
+          const history: { role: "user" | "assistant"; content: string }[] = messages
+            .filter((m) => m.role === "user" || m.role === "assistant")
+            .slice(-8)
+            .map((m) => ({ role: m.role as "user" | "assistant", content: m.content }));
+          if (activeConv?.summary) {
+            history.unshift({ role: "assistant", content: `Earlier conversation summary: ${activeConv.summary.slice(0, 2000)}` });
+          }
+          try {
+            const cop = await runCopilot(wireText, history, ctrl.signal, (label) => setLiveChips((cs) => [...cs.slice(-5), label]));
+            if (ctrl.signal.aborted || cop.stoppedReason === "cancelled") {
+              await api
+                .appendMessage({
+                  conversationId: convId,
+                  role: "assistant",
+                  content: "(stopped)",
+                  metaJson: stringifyMeta({ stopped: true, toolActivity: cop.toolActivity.length ? cop.toolActivity : undefined }),
+                })
+                .catch(() => undefined);
+              await reloadMessages(convId).catch(() => undefined);
+            } else if (cop.outcome?.general) {
+              await runGeneralStream(convId, turns);
+            } else {
+              const outcome = cop.outcome;
+              const proposals: StoredProposal[] = [];
+              let additiveReasons: string[] | undefined;
+              if (outcome?.change) {
+                const proposal: StoredProposal = {
+                  change: outcome.change,
+                  label: `${outcome.skillName} — ${outcome.badge}`,
+                  summary: outcome.message ?? "",
+                  badge: outcome.badge,
+                  status: "pending",
+                };
+                if (applyMode === "auto") {
+                  const cls = classifyChange(outcome.change);
+                  if (cls.additive) {
+                    await applyChange(outcome.change);
+                    proposal.status = "auto-applied";
+                  } else {
+                    additiveReasons = cls.reasons;
+                  }
+                }
+                proposals.push(proposal);
+              }
+              const badge: Badge = outcome?.badge ?? (cop.repairs > 0 ? "FAILED-AND-REPAIRED" : "UNVERIFIED");
+              const ameta: MessageMeta = {
+                proposals: proposals.length ? proposals : undefined,
+                skillId: outcome?.skillId,
+                skillName: outcome?.skillName,
+                badgeEvidence: outcome?.badgeEvidence?.length ? outcome.badgeEvidence : undefined,
+                toolActivity: [
+                  ...cop.toolActivity,
+                  ...(outcome ? [`Ran ${outcome.skillName}`] : []),
+                  cop.repairs > 0 ? `Repaired ${cop.repairs}×` : undefined,
+                ].filter((x): x is string => !!x),
+                additiveReasons,
+              };
+              const content = cop.text.trim() || outcome?.message?.trim() || "Done — see below.";
+              await api.appendMessage({
+                conversationId: convId,
+                role: "assistant",
+                content,
+                metaJson: stringifyMeta(ameta),
+                badge,
+              });
+              if (cop.summary) {
+                await api.setConversationSummary(convId, cop.summary, null).catch(() => undefined);
+              }
+              await reloadMessages(convId);
+            }
+          } finally {
+            abortRef.current = null;
+            setCopilotBusy(false);
+            setLiveChips([]);
+          }
+        } else if (effectiveSkill === "general") {
           await runGeneralStream(convId, turns);
         } else {
           const outcome = await runSkill(wireText, effectiveSkill, mode);
@@ -454,7 +556,7 @@ export default function AiChatPanel(props: Props) {
         textareaRef.current?.focus();
       }
     },
-    [draft, boardId, activeConv, images, files, refs, selectionPinned, getContext, mode, skillId, applyMode, messages, runSkill, runGeneralStream, classifyChange, applyChange, reloadMessages, reloadConvs],
+    [draft, boardId, activeConv, images, files, refs, selectionPinned, getContext, mode, skillId, applyMode, messages, runSkill, runCopilot, runGeneralStream, classifyChange, applyChange, reloadMessages, reloadConvs],
   );
 
   const decide = async (m: UiMessage, index: number, accept: boolean) => {
@@ -708,7 +810,16 @@ export default function AiChatPanel(props: Props) {
             </div>
           </div>
         ))}
-        {busy && streamKey === null && <p className="text-xs text-slate-400 italic">Working…</p>}
+        {busy && streamKey === null && !copilotBusy && <p className="text-xs text-slate-400 italic">Working…</p>}
+        {copilotBusy && liveChips.length > 0 && (
+          <div className="flex flex-wrap gap-1" aria-label="Agent tool activity">
+            {liveChips.map((t, i) => (
+              <span key={i} className="text-[10px] px-1.5 py-0.5 rounded-full border border-slate-200 dark:border-[#2A303B] text-slate-500 dark:text-slate-400">
+                {t}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
 
       {error && (
@@ -831,7 +942,7 @@ export default function AiChatPanel(props: Props) {
           </button>
           <span className="text-[11px] text-slate-400 ml-1">{skillLabel} · {modeLabel(mode)}</span>
           <span className="ml-auto flex gap-1.5">
-            {streamKey && (
+            {(streamKey || copilotBusy) && (
               <button type="button" className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-300 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 text-xs" onClick={() => abortRef.current?.abort()} title="Stop generating (partial reply is kept)">
                 <Square className="w-3.5 h-3.5" /> Stop
               </button>

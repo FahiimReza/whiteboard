@@ -117,6 +117,22 @@ pub struct ChatMessage {
     pub created_at: i64,
 }
 
+/// One cached handwriting transcription (v6; AI Co-Pilot v2 Stage 3).
+/// `group_hash` identifies the clustered stroke set; a user correction in
+/// `corrected_text` overrides the model reading everywhere it is shown.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct InkTranscription {
+    pub group_hash: String,
+    pub board_id: i64,
+    pub strokes_hash: String,
+    pub text: String,
+    pub latex: Option<String>,
+    pub confidence: Option<f64>,
+    pub corrected_text: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 pub const HISTORY_KEEP_PER_BOARD: i64 = 50;
 pub const HISTORY_AUTO_THROTTLE_SECS: i64 = 60;
 /// Per-board ceiling on stored (compressed) history bytes (#15 size cap):
@@ -138,7 +154,23 @@ pub const HISTORY_MAX_BYTES_PER_BOARD: i64 = 8 * 1024 * 1024;
 /// the live chat panel. FK CASCADE ties chats to boards (permanent delete
 /// removes them; soft-delete/trash keeps them). Chat is not snapshot
 /// content — history snapshots stay canvas+note only.
-pub const SCHEMA_VERSION: i64 = 5;
+/// v6 (AI Co-Pilot v2 Stage 3): `ink_transcriptions` — cached vision-model
+/// readings of clustered freedraw strokes, with user corrections.
+pub const SCHEMA_VERSION: i64 = 6;
+
+fn ink_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InkTranscription> {
+    Ok(InkTranscription {
+        group_hash: row.get(0)?,
+        board_id: row.get(1)?,
+        strokes_hash: row.get(2)?,
+        text: row.get(3)?,
+        latex: row.get(4)?,
+        confidence: row.get(5)?,
+        corrected_text: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
 
 fn conv_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatConversation> {
     Ok(ChatConversation {
@@ -552,6 +584,9 @@ impl Db {
         if version < 5 {
             self.migrate_to_v5(&conn)?;
         }
+        if version < 6 {
+            self.migrate_to_v6(&conn)?;
+        }
         // ensure at least one board (FTS row comes from the boards trigger)
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM boards", [], |r| r.get(0))
@@ -835,6 +870,105 @@ impl Db {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// v5 -> v6: cached handwriting transcriptions (AI Co-Pilot v2 Stage 3).
+    /// Purely additive.
+    fn migrate_to_v6(&self, conn: &Connection) -> Result<(), String> {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS ink_transcriptions (
+                group_hash TEXT PRIMARY KEY,
+                board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+                strokes_hash TEXT NOT NULL,
+                text TEXT NOT NULL,
+                latex TEXT,
+                confidence REAL,
+                corrected_text TEXT,
+                created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_ink_board ON ink_transcriptions(board_id);
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_ink_transcriptions(&self, board_id: i64) -> Result<Vec<InkTranscription>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT group_hash, board_id, strokes_hash, text, latex, confidence, \
+                 corrected_text, created_at, updated_at FROM ink_transcriptions \
+                 WHERE board_id = ?1 ORDER BY created_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![board_id], ink_from_row)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Insert or refresh a transcription. An existing user correction is
+    /// preserved across re-transcriptions.
+    pub fn save_ink_transcription(
+        &self,
+        group_hash: &str,
+        board_id: i64,
+        strokes_hash: &str,
+        text: &str,
+        latex: Option<&str>,
+        confidence: Option<f64>,
+    ) -> Result<InkTranscription, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO ink_transcriptions (group_hash, board_id, strokes_hash, text, latex, confidence) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(group_hash) DO UPDATE SET strokes_hash = excluded.strokes_hash, \
+             text = excluded.text, latex = excluded.latex, confidence = excluded.confidence, \
+             updated_at = strftime('%s','now')",
+            params![group_hash, board_id, strokes_hash, text, latex, confidence],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT group_hash, board_id, strokes_hash, text, latex, confidence, \
+             corrected_text, created_at, updated_at FROM ink_transcriptions WHERE group_hash = ?1",
+            params![group_hash],
+            ink_from_row,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn correct_ink_transcription(
+        &self,
+        group_hash: &str,
+        corrected_text: &str,
+    ) -> Result<InkTranscription, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute(
+                "UPDATE ink_transcriptions SET corrected_text = ?1, updated_at = strftime('%s','now') \
+                 WHERE group_hash = ?2",
+                params![corrected_text, group_hash],
+            )
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("no transcription with that hash".into());
+        }
+        conn.query_row(
+            "SELECT group_hash, board_id, strokes_hash, text, latex, confidence, \
+             corrected_text, created_at, updated_at FROM ink_transcriptions WHERE group_hash = ?1",
+            params![group_hash],
+            ink_from_row,
+        )
+        .map_err(|e| e.to_string())
     }
 
     pub fn list_conversations(&self, board_id: i64) -> Result<Vec<ChatConversation>, String> {
@@ -2401,7 +2535,7 @@ mod tests {
         let db = Db::new(path.clone()).unwrap();
         let conn = db.conn.lock().unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 5, "v4 db migrated to v5");
+        assert_eq!(v, SCHEMA_VERSION, "v4 db migrated through v5/v6 to current schema");
         drop(conn);
         let conv = db
             .create_conversation(board_id, "New chat", "do", None, "ask")
@@ -2410,5 +2544,31 @@ mod tests {
         assert_eq!(db.get_messages(conv.id).unwrap().len(), 1);
         db.delete_board(board_id).unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ink_transcriptions_save_correct_cascade() {
+        let (db, _p) = temp_db("ink");
+        let b = db.create_board("InkBoard").unwrap();
+        let saved = db
+            .save_ink_transcription("gh1", b.id, "sh1", "velocity", Some("v = d/t"), Some(0.72))
+            .unwrap();
+        assert_eq!(saved.text, "velocity");
+        assert_eq!(saved.confidence, Some(0.72));
+        assert_eq!(saved.corrected_text, None);
+        // Correction sticks and survives a re-transcription upsert.
+        let fixed = db.correct_ink_transcription("gh1", "Velocity").unwrap();
+        assert_eq!(fixed.corrected_text.as_deref(), Some("Velocity"));
+        let again = db
+            .save_ink_transcription("gh1", b.id, "sh1", "vel0city", None, Some(0.8))
+            .unwrap();
+        assert_eq!(again.text, "vel0city");
+        assert_eq!(again.corrected_text.as_deref(), Some("Velocity"), "correction preserved");
+        let list = db.list_ink_transcriptions(b.id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(db.correct_ink_transcription("missing", "x").is_err());
+        // Permanent board delete cascades transcriptions away.
+        db.delete_board(b.id).unwrap();
+        assert!(db.list_ink_transcriptions(b.id).unwrap().is_empty());
     }
 }

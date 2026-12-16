@@ -94,6 +94,17 @@ export type ChatMessage = {
   badge: string | null;
   created_at: number;
 };
+export type InkTranscription = {
+  group_hash: string;
+  board_id: number;
+  strokes_hash: string;
+  text: string;
+  latex: string | null;
+  confidence: number | null;
+  corrected_text: string | null;
+  created_at: number;
+  updated_at: number;
+};
 
 export const api = {
   listBoards: () => invoke<Board[]>("list_boards"),
@@ -180,4 +191,16 @@ export const api = {
     invoke<ChatMessage>("update_message_meta", { messageId, metaJson, badge }),
   clearConversationHistory: (id: number) => invoke<void>("clear_conversation_history", { id }),
   deleteConversation: (id: number) => invoke<void>("delete_conversation", { id }),
+  getInkTranscriptions: (boardId: number) => invoke<InkTranscription[]>("get_ink_transcriptions", { boardId }),
+  saveInkTranscription: (args: { groupHash: string; boardId: number; strokesHash: string; text: string; latex: string | null; confidence: number | null }) =>
+    invoke<InkTranscription>("save_ink_transcription", {
+      groupHash: args.groupHash,
+      boardId: args.boardId,
+      strokesHash: args.strokesHash,
+      text: args.text,
+      latex: args.latex,
+      confidence: args.confidence,
+    }),
+  correctInkTranscription: (groupHash: string, correctedText: string) =>
+    invoke<InkTranscription>("correct_ink_transcription", { groupHash, correctedText }),
 };

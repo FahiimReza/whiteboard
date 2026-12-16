@@ -42,12 +42,12 @@ one model. Multi-user, sync, and collaboration are **not** present in any form.
 | Identifier | `com.diego.whiteboard` |
 | Last commit | `7d72265179a4de9c3dda56513e9bcb16f171d0d2` — "feat: native save dialogs, resumable model download, rewrite echo retry, encrypted-db .bak rotation" (2026-12-15) |
 | Build targets | Windows x64 only (tested). Tauri bundle targets: `"all"` (produces NSIS + MSI on this machine). |
-| Installers built | NSIS `whiteboard_0.1.0_x64-setup.exe` — **30.59 MiB**; MSI `whiteboard_0.1.0_x64_en-US.msi` — **41.57 MiB** |
+| Installers built | NSIS `whiteboard_0.1.0_x64-setup.exe` — **31.68 MiB**; MSI `whiteboard_0.1.0_x64_en-US.msi` — **42.57 MiB** |
 | Installed app exe | 22,754,304 bytes |
 | Bundled sidecar | `llama-server` stub exe 10,240 bytes + 30 DLLs totalling 62,869,504 bytes (in `resources/`) |
 | Model (downloaded at runtime, not bundled) | 2,497,280,736 bytes on user disk |
 | Feature checklist | 29/30 DONE, 1 BLOCKED (voice notes); Skills rows 31–38 DONE (unit-verified; Math path also LIVE-verified) — see §6 / `FEATURES.md` |
-| Tests | 229 frontend (27 files) + 55 Rust, all passing; clippy clean (AI Co-Pilot v2 Stage 2, 2026-12-16). |
+| Tests | 259 frontend (28 files) + 56 Rust, all passing; clippy clean (AI Co-Pilot v2 Stage 3, 2026-12-16). |
 
 ---
 
@@ -246,6 +246,7 @@ check quoted/cited passages exist verbatim in the source before VERIFIED.
 | Metadata (tags/backlinks) refresh | 700 ms debounce after note edits. |
 | History snapshots | Auto-snapshot on save, throttled to 1 per 60 s per board, skipped if identical to latest; max 50 kept per board (§5.1). |
 | Chat history (v5) | AI chat conversations/messages live in `chat_conversations`/`chat_messages` (AI Co-Pilot v2 Stage 2). Chat is **not** history-snapshot content — snapshots remain canvas+note only, so restores never replay or erase chats. Permanent board delete cascades chats away; trash (soft delete) keeps them. Whole-DB encryption covers them automatically. Backups v2 carry chats additively (matched by board name on import). |
+| Ink transcriptions (v6) | Cached vision readings of clustered freedraw handwriting in `ink_transcriptions` (AI Co-Pilot v2 Stage 3): `group_hash` (SHA-256 of rounded stroke points) PK, FK CASCADE from boards. A user correction (`corrected_text`, set from the canvas InkOverlay editor) overrides the model reading everywhere and is preserved across re-transcriptions. Like chats, not snapshot content. |
 | Encrypted-mode persist | After each successful command, at most once per 30 s (`PERSIST_INTERVAL_SECS`), plus on exit. Persist failure is logged only; the command result is unaffected. |
 | Crash, unencrypted | SQLite WAL (`journal_mode=WAL`, `busy_timeout=5000`); at most the in-flight debounced save (≤500 ms of edits) can be lost; WAL recovery on next open. Sidecar becomes an orphan → killed by next launch's cleanup (§3.2.1). |
 | Crash, encrypted | DB exists only in memory → ≤30 s of edits lost; on disk remain the last good `.enc` (and previous `.bak`). **No plaintext copy is ever written while encryption is on** — verified by directory listing during live QA. |

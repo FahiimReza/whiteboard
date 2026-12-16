@@ -483,6 +483,17 @@ fn update_message_meta(state: tauri::State<'_, SharedDb>, message_id: i64, meta_
 }
 #[tauri::command]
 fn clear_conversation_history(state: tauri::State<'_, SharedDb>, id: i64) -> Result<(), String> { with_db(&state, |d| d.clear_conversation_history(id)) }
+// --- Handwriting transcriptions (v6, Stage 3) ---
+#[tauri::command]
+fn get_ink_transcriptions(state: tauri::State<'_, SharedDb>, board_id: i64) -> Result<Vec<db::InkTranscription>, String> { with_db(&state, |d| d.list_ink_transcriptions(board_id)) }
+#[tauri::command]
+fn save_ink_transcription(state: tauri::State<'_, SharedDb>, group_hash: String, board_id: i64, strokes_hash: String, text: String, latex: Option<String>, confidence: Option<f64>) -> Result<db::InkTranscription, String> {
+    with_db(&state, |d| d.save_ink_transcription(&group_hash, board_id, &strokes_hash, &text, latex.as_deref(), confidence))
+}
+#[tauri::command]
+fn correct_ink_transcription(state: tauri::State<'_, SharedDb>, group_hash: String, corrected_text: String) -> Result<db::InkTranscription, String> {
+    with_db(&state, |d| d.correct_ink_transcription(&group_hash, &corrected_text))
+}
 #[tauri::command]
 fn delete_conversation(state: tauri::State<'_, SharedDb>, id: i64) -> Result<(), String> { with_db(&state, |d| d.delete_conversation(id)) }
 #[tauri::command]
@@ -1436,7 +1447,8 @@ pub fn run() {
             import_local_model, run_coherence_test,
             list_conversations, create_conversation, get_messages, append_message,
             update_conversation, set_conversation_summary, update_message_meta,
-            clear_conversation_history, delete_conversation
+            clear_conversation_history, delete_conversation,
+            get_ink_transcriptions, save_ink_transcription, correct_ink_transcription
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application");

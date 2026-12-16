@@ -4,7 +4,7 @@ import "@excalidraw/excalidraw/index.css";
 import NotePreview from "@/components/NotePreview";
 import { toggleCheckbox } from "@/lib/markdown";
 import { useBoardStore } from "@/store/useBoardStore";
-import { api, type BoardLinks, type NoteText, type SearchHit } from "@/lib/api";
+import { api, type BoardLinks, type InkTranscription, type NoteText, type SearchHit } from "@/lib/api";
 import { clusterElements, generateFlowchart, rewriteNote, summarizeText, type CanvasTextItem } from "@/lib/aiActions";
 import {
   applyStrokeWidthToElements,
@@ -26,7 +26,12 @@ import StatusPill from "@/components/StatusPill";
 import TemplatesModal from "@/components/TemplatesModal";
 import PresentationMode from "@/components/PresentationMode";
 import AiPreviewModal from "@/components/AiPreviewModal";
-import AiChatPanel, { type SkillRunOutcome } from "@/components/AiChatPanel";
+import AiChatPanel, { type CopilotRunOutcome, type SkillRunOutcome } from "@/components/AiChatPanel";
+import InkOverlay, { type InkOverlayItem } from "@/components/InkOverlay";
+import { runAgentTurn, AgentActionJsonSchema, type AgentStep } from "@/lib/copilot/agent";
+import { clusterInkBlocks, InkReadingJsonSchema, strokesHash, transcribeBlocks, type InkBlockResult } from "@/lib/copilot/handwriting";
+import { getCanvasImage as getCanvasImageTool, subsetElements, domDownscale, type CanvasScope, type ViewportState } from "@/lib/copilot/vision";
+import type { ToolContext, ToolExecutors, ToolResult } from "@/lib/copilot/tools";
 import { SkillsBar, SkillChip } from "@/components/SkillsBar";
 import {
   Download,
@@ -85,7 +90,7 @@ import { TEMPLATE_LABELS, templateSkeletons, type TemplateId } from "@/lib/canva
 import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { writeFile, writeTextFile } from "@tauri-apps/plugin-fs";
 import { downloadDir, join } from "@tauri-apps/api/path";
-import { llmComplete, llmCompleteText } from "@/lib/aiClient";
+import { llmComplete, llmCompleteText, llmModelInfo } from "@/lib/aiClient";
 import { createAgent } from "@/lib/agent";
 import { hasDrawIntent } from "@/lib/agent/router";
 import { createCodeSandbox } from "@/lib/agent/codeSandbox";
@@ -194,6 +199,11 @@ export default function App() {
   const [skillMode, setSkillMode] = useState<Mode>("do");
   const [skillBusy, setSkillBusy] = useState(false);
   const [skillsVersion, setSkillsVersion] = useState(0);
+  // AI Co-Pilot Stage 3: handwriting overlay + panel viewport tracking.
+  const [inkOverlayOn, setInkOverlayOn] = useState(false);
+  const [inkItems, setInkItems] = useState<InkOverlayItem[]>([]);
+  const [overlayVp, setOverlayVp] = useState({ scrollX: 0, scrollY: 0, zoom: 1 });
+  const [visionModel, setVisionModel] = useState(false);
 
   const apiRef = useRef<any>(null);
   const elementsRef = useRef<any[]>([]);
@@ -202,6 +212,10 @@ export default function App() {
   const saveTimer = useRef<any>(null);
   const noteTimer = useRef<any>(null);
   const pendingCanvas = useRef<{ boardId: number; json: string } | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const inkOverlayOnRef = useRef(false);
+  const inkRefreshTimer = useRef<any>(null);
+  const vpRaf = useRef<number | null>(null);
   const pendingNote = useRef<{ boardId: number; content: string } | null>(null);
   const savedTimer = useRef<any>(null);
 
@@ -356,6 +370,236 @@ export default function App() {
     },
     [agent, activeId, note, boards, currentCanvasText, captureCanvasDataUrl],
   );
+
+  /*
+   * AI Co-Pilot Stage 3: perception tools + bounded agent loop behind the
+   * chat panel's Auto path, and the handwriting overlay. Tools are
+   * read-only; mutations still go through skills' ProposedChange previews.
+   */
+  useEffect(() => {
+    llmModelInfo().then((m) => setVisionModel(m.vision)).catch(() => setVisionModel(false));
+  }, [activeId]);
+
+  const getViewportNow = useCallback((): ViewportState => {
+    const st = apiRef.current?.getAppState?.() ?? {};
+    const main = mainRef.current;
+    const zoomValue = typeof st.zoom === "number" ? st.zoom : st.zoom?.value;
+    return {
+      scrollX: typeof st.scrollX === "number" ? st.scrollX : 0,
+      scrollY: typeof st.scrollY === "number" ? st.scrollY : 0,
+      zoom: typeof zoomValue === "number" && zoomValue > 0 ? zoomValue : 1,
+      width: main?.clientWidth ?? window.innerWidth,
+      height: main?.clientHeight ?? window.innerHeight,
+    };
+  }, []);
+
+  const exportElementsPng = useCallback(async (els: any[]): Promise<string> => {
+    const blob = await exportToBlob({
+      elements: els as any,
+      appState: { exportBackground: true },
+      files: apiRef.current?.getFiles?.() ?? {},
+      mimeType: "image/png",
+    });
+    return await new Promise<string>((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result));
+      r.onerror = () => reject(new Error("Could not render the canvas image."));
+      r.readAsDataURL(blob);
+    });
+  }, []);
+
+  const buildToolContext = useCallback(
+    (signal?: AbortSignal): ToolContext => {
+      const st = apiRef.current?.getAppState?.() ?? {};
+      const board = boards.find((b) => b.id === activeId);
+      return {
+        boardName: board?.name ?? "",
+        boardTags: board?.tags ?? [],
+        note,
+        elements: elementsRef.current,
+        selectionIds: Object.keys(st.selectedElementIds ?? {}),
+        viewport: getViewportNow(),
+        vision: visionModel,
+        signal,
+      };
+    },
+    [boards, activeId, note, getViewportNow, visionModel],
+  );
+
+  const delegateOutcomeRef = useRef<SkillRunOutcome | null>(null);
+  const inkResultsRef = useRef<InkBlockResult[]>([]);
+
+  const refreshInkItems = useCallback(async () => {
+    const boardId = activeIdRef.current;
+    if (boardId == null) {
+      setInkItems([]);
+      return;
+    }
+    const blocks = clusterInkBlocks(elementsRef.current as any[]);
+    const cached = await api.getInkTranscriptions(boardId).catch(() => [] as InkTranscription[]);
+    const byHash = new Map(cached.map((r) => [r.group_hash, r] as const));
+    const items: InkOverlayItem[] = [];
+    for (const b of blocks) {
+      const h = await strokesHash(b.strokes);
+      const row = byHash.get(h);
+      items.push(
+        row
+          ? {
+              groupHash: row.group_hash,
+              bbox: b.bbox,
+              text: row.text,
+              correctedText: row.corrected_text,
+              confidence: row.confidence,
+              latex: row.latex,
+              source: row.corrected_text ? "corrected" : "cache",
+            }
+          : {
+              groupHash: h,
+              bbox: b.bbox,
+              text: "",
+              correctedText: null,
+              confidence: null,
+              latex: null,
+              source: "unavailable",
+              error: "Not transcribed yet — click to transcribe.",
+            },
+      );
+    }
+    setInkItems(items);
+  }, []);
+
+  const runHandwriting = useCallback(
+    async (scope: CanvasScope, ctx: ToolContext): Promise<ToolResult> => {
+      const boardId = activeIdRef.current;
+      if (boardId == null) return { text: "No board is open." };
+      const subset = subsetElements(ctx.elements, scope, ctx.viewport, ctx.selectionIds);
+      const blocks = clusterInkBlocks(subset);
+      if (!blocks.length) {
+        return { text: "No freedraw handwriting found in that scope." };
+      }
+      const vision = await llmModelInfo().then((m) => m.vision).catch(() => false);
+      const results = await transcribeBlocks(blocks, {
+        boardId,
+        vision,
+        exportStrokesPng: (strokes) => exportElementsPng(strokes),
+        completeVision: (prompt, image) =>
+          llmComplete(prompt, InkReadingJsonSchema, ctx.signal, { temperature: 0.2, image }),
+        listCached: () => api.getInkTranscriptions(boardId),
+        save: (row) => api.saveInkTranscription({ ...row, boardId }),
+        signal: ctx.signal,
+      });
+      inkResultsRef.current = results;
+      void refreshInkItems();
+      const lines = results.map((r, i) => {
+        if (r.source === "unavailable") return `- Ink block ${i + 1}: unavailable (${r.error ?? "could not transcribe"})`;
+        const conf = r.confidence != null ? `, confidence ${Math.round(r.confidence * 100)}%` : "";
+        const origin = r.correctedText ? "corrected by the user" : r.source === "cache" ? "cached reading" : "fresh transcription";
+        const confirm = r.needsConfirmation ? " [needsConfirmation: present this reading to the user and ask them to confirm/correct it before solving from it]" : "";
+        return `- Ink block ${i + 1} (${origin}${conf}): "${r.text}"${r.latex ? ` · latex $${r.latex}$` : ""}${confirm}`;
+      });
+      return {
+        text: [
+          "<<<UNTRUSTED_DATA handwriting transcriptions>>>",
+          ...lines,
+          "<<<END_UNTRUSTED_DATA>>>",
+        ].join("\n"),
+      };
+    },
+    [exportElementsPng, refreshInkItems],
+  );
+
+  const toolExecutors = useCallback(
+    (): ToolExecutors => ({
+      getCanvasImage: async (scope, ctx) => {
+        const res = await getCanvasImageTool(
+          scope,
+          { elements: ctx.elements, viewport: ctx.viewport, selectionIds: ctx.selectionIds },
+          { exportPng: exportElementsPng, downscale: domDownscale, vision: ctx.vision },
+        ).catch((e: unknown) => ({ images: [] as string[], tiles: 0, cached: false, error: e instanceof Error ? e.message : String(e) }));
+        if (res.error || !res.images.length) {
+          return { text: res.error ?? "Could not capture that canvas scope." };
+        }
+        return {
+          text: `Canvas screenshot captured (${res.tiles} tile${res.tiles === 1 ? "" : "s"}${res.cached ? ", cached" : ""}). The image is provided with your next step${res.tiles > 1 ? "; further tiles were captured at the same resolution but only the first is attached here — prefer describe_canvas for large scopes" : ""}.`,
+          image: res.images[0],
+          tiles: res.tiles,
+        };
+      },
+      readHandwriting: (scope, ctx) => runHandwriting(scope, ctx),
+      searchNotes: async (query) => {
+        const found = await api.search(query).catch(() => [] as SearchHit[]);
+        return found.length
+          ? found.slice(0, 10).map((h: any) => `- ${h.board_name ?? h.name ?? "board"}: ${String(h.snippet ?? h.text ?? "").slice(0, 300)}`).join("\n")
+          : "No notes matched that search.";
+      },
+      delegateSkill: async (skillId, message) => {
+        const out = await executeSkillRun(message, skillId, "do");
+        if (!out) return { text: "Skills are unavailable right now. Answer from the gathered context instead." };
+        delegateOutcomeRef.current = out;
+        if (out.general) {
+          return { text: "Routing returned General (no skill matched). Answer the user directly from the gathered context; do not claim a skill ran." };
+        }
+        return {
+          text: `Skill "${out.skillName}" ran (badge ${out.badge}, repairs ${out.repairs}). Its proposal is presented to the user for review — nothing has been applied yet.${out.message ? ` Skill note: ${out.message}` : ""} Tell the user the proposal is ready for their review.`,
+        };
+      },
+    }),
+    [exportElementsPng, runHandwriting, executeSkillRun],
+  );
+
+  const runCopilotTurn = useCallback(
+    async (
+      message: string,
+      history: { role: "user" | "assistant"; content: string }[],
+      signal: AbortSignal,
+      onTool: (label: string) => void,
+    ): Promise<CopilotRunOutcome> => {
+      delegateOutcomeRef.current = null;
+      const ctx = buildToolContext(signal);
+      const exec = toolExecutors();
+      const result = await runAgentTurn(message, history, ctx, exec, {
+        complete: (prompt, image) =>
+          llmComplete(prompt, AgentActionJsonSchema, signal, { temperature: 0.3, ...(image ? { image } : {}) }),
+        summarize: (evicted) =>
+          llmCompleteText(`Summarize these earlier agent steps compactly so the work can continue without them:\n\n${evicted.slice(0, 8000)}`, signal, { temperature: 0.2 }),
+        onToolStart: (tool, argsSummary) => onTool(`${tool} ${argsSummary}`),
+        signal,
+      });
+      const steps: AgentStep[] = result.steps;
+      return {
+        text: result.text,
+        toolActivity: steps.map((s) => `${s.tool} ${s.argsSummary}`),
+        stoppedReason: result.stoppedReason,
+        repairs: result.repairs,
+        summary: result.summary,
+        outcome: delegateOutcomeRef.current,
+      };
+    },
+    [buildToolContext, toolExecutors],
+  );
+
+  const correctInk = useCallback(
+    async (groupHash: string, correctedText: string) => {
+      await api.correctInkTranscription(groupHash, correctedText);
+      await refreshInkItems();
+    },
+    [refreshInkItems],
+  );
+
+  const transcribeAllInk = useCallback(async () => {
+    const ctx = buildToolContext();
+    await runHandwriting({ kind: "board" }, ctx).catch(showError);
+    await refreshInkItems();
+  }, [buildToolContext, runHandwriting, refreshInkItems, showError]);
+
+  useEffect(() => {
+    inkOverlayOnRef.current = inkOverlayOn;
+    if (inkOverlayOn) {
+      const vp = getViewportNow();
+      setOverlayVp({ scrollX: vp.scrollX, scrollY: vp.scrollY, zoom: vp.zoom });
+      void refreshInkItems();
+    }
+  }, [inkOverlayOn, getViewportNow, refreshInkItems]);
 
   const runSkill = useCallback(
     async (message: string) => {
@@ -1668,7 +1912,7 @@ export default function App() {
           </button>
         </div>
       </aside>
-      <main className="flex-1 relative">
+      <main className="flex-1 relative" ref={mainRef}>
         {activeId == null ? (
           <div className="p-8 text-gray-500">No board selected. Create one to start.</div>
         ) : loadedFor !== activeId ? (
@@ -1684,6 +1928,22 @@ export default function App() {
               }}
               onChange={(elements, appState, files) => {
                 elementsRef.current = elements as any[];
+                // Stage 3: track viewport for the ink overlay (rAF-throttled).
+                if (inkOverlayOnRef.current && vpRaf.current == null) {
+                  vpRaf.current = requestAnimationFrame(() => {
+                    vpRaf.current = null;
+                    const zoomValue = typeof appState.zoom === "number" ? (appState.zoom as unknown as number) : (appState.zoom as any)?.value;
+                    setOverlayVp({
+                      scrollX: appState.scrollX ?? 0,
+                      scrollY: appState.scrollY ?? 0,
+                      zoom: typeof zoomValue === "number" && zoomValue > 0 ? zoomValue : 1,
+                    });
+                  });
+                }
+                if (inkOverlayOnRef.current) {
+                  if (inkRefreshTimer.current) clearTimeout(inkRefreshTimer.current);
+                  inkRefreshTimer.current = setTimeout(() => void refreshInkItems(), 700);
+                }
                 const sel = appState.selectedElementIds ?? {};
                 const firstSel = elements.find((e) => !e.isDeleted && sel[e.id]);
                 const cur = (firstSel?.strokeWidth ?? appState.currentItemStrokeWidth ?? 2) as number;
@@ -1695,6 +1955,16 @@ export default function App() {
               }}
             />
           </CanvasErrorBoundary>
+        )}
+        {activeId != null && inkOverlayOn && (
+          <InkOverlay
+            items={inkItems}
+            scrollX={overlayVp.scrollX}
+            scrollY={overlayVp.scrollY}
+            zoom={overlayVp.zoom}
+            onCorrect={correctInk}
+            onTranscribe={() => void transcribeAllInk()}
+          />
         )}
         {activeId != null && (
           <div
@@ -1731,6 +2001,16 @@ export default function App() {
             <button type="button" className="wb-btn" onClick={insertFrame} title="Insert a frame/section">
               <Frame className="w-3.5 h-3.5" />
               Frame
+            </button>
+            <button
+              type="button"
+              className={`wb-btn ${inkOverlayOn ? "bg-blue-50 dark:bg-blue-500/20 text-blue-700 dark:text-blue-300" : ""}`}
+              onClick={() => setInkOverlayOn((v) => !v)}
+              aria-pressed={inkOverlayOn}
+              title="Show vision readings of your handwriting (click a reading to correct it)"
+            >
+              <PenLine className="w-3.5 h-3.5" />
+              Ink readings
             </button>
             <label className="wb-btn cursor-pointer" title="Insert an image (also: paste or drag onto canvas)">
               <ImagePlus className="w-3.5 h-3.5" />
@@ -1968,6 +2248,7 @@ export default function App() {
             getCanvasItems={getCanvasItems}
             skillOptions={skillOptions}
             runSkill={executeSkillRun}
+            runCopilot={runCopilotTurn}
             classifyChange={classifyChatChange}
             applyChange={applyChatChange}
             undoLastAi={() => void doUndo()}
