@@ -16,6 +16,8 @@ export type StoredProposal = {
   summary: string;
   badge: string;
   status: ProposalStatus;
+  /** Stage 4 edit-tool proposal: change is an already-converted full element list — apply directly, never append. */
+  direct?: boolean;
 };
 
 export type AttachmentRef = { kind: "element" | "frame" | "board" | "note"; id?: string; label: string };

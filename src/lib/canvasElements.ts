@@ -69,8 +69,27 @@ export function boundArrowSkeleton(from: Rect, to: Rect, id: string): AnyEl {
   };
 }
 
+/** convertToExcalidrawElements drops arrow start/end bindings (verified live:
+ *  bindings survive storage round-trips but not conversion). Re-attach them
+ *  from the source skeletons by id; call before linkBoundElements. */
+export function restoreArrowBindings<T extends AnyEl>(converted: T[], skeletons: AnyEl[]): T[] {
+  const want = new Map<string, AnyEl>();
+  for (const s of skeletons) if (s.type === "arrow") want.set(s.id, s);
+  const ids = new Set(converted.map((e) => e.id));
+  for (const el of converted) {
+    if (el.type !== "arrow") continue;
+    const src = want.get(el.id);
+    if (!src) continue;
+    const sb = src.startBinding as { elementId?: string } | undefined;
+    const eb = src.endBinding as { elementId?: string } | undefined;
+    if (sb?.elementId && ids.has(sb.elementId)) (el as AnyEl).startBinding = sb;
+    if (eb?.elementId && ids.has(eb.elementId)) (el as AnyEl).endBinding = eb;
+  }
+  return converted;
+}
+
 /** Post-process converted elements: register each bound arrow in the
- * `boundElements` of its endpoints (Excalidraw needs both sides set). */
+ *  `boundElements` of its endpoints (Excalidraw needs both sides set). */
 export function linkBoundElements<T extends AnyEl>(elements: T[]): T[] {
   const byId = new Map<string, AnyEl>();
   for (const el of elements) byId.set(el.id, el);
@@ -100,6 +119,116 @@ export function rectSkeleton(
   extra: AnyEl = {},
 ): AnyEl {
   return { type: "rectangle", id, x, y, width, height, label: { text: label }, ...extra };
+}
+
+export function ellipseSkeleton(
+  id: string,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  label: string,
+  extra: AnyEl = {},
+): AnyEl {
+  return { type: "ellipse", id, x, y, width, height, label: { text: label }, ...extra };
+}
+
+export function diamondSkeleton(
+  id: string,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  label: string,
+  extra: AnyEl = {},
+): AnyEl {
+  return { type: "diamond", id, x, y, width, height, label: { text: label }, ...extra };
+}
+
+/** Straight 2-point line skeleton (points relative to x/y). */
+export function lineSkeleton(
+  id: string,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  extra: AnyEl = {},
+): AnyEl {
+  return {
+    type: "line",
+    id,
+    x: x1,
+    y: y1,
+    width: Math.abs(x2 - x1),
+    height: Math.abs(y2 - y1),
+    points: [
+      [0, 0],
+      [x2 - x1, y2 - y1],
+    ],
+    ...extra,
+  };
+}
+
+/** Freedraw skeleton from absolute points (stored relative to min corner). */
+export function freedrawSkeleton(id: string, points: [number, number][], extra: AnyEl = {}): AnyEl {
+  if (!points.length) return { type: "freedraw", id, x: 0, y: 0, width: 0, height: 0, points: [], ...extra };
+  const minX = Math.min(...points.map((p) => p[0]));
+  const minY = Math.min(...points.map((p) => p[1]));
+  const maxX = Math.max(...points.map((p) => p[0]));
+  const maxY = Math.max(...points.map((p) => p[1]));
+  return {
+    type: "freedraw",
+    id,
+    x: minX,
+    y: minY,
+    width: maxX - minX,
+    height: maxY - minY,
+    points: points.map(([x, y]) => [x - minX, y - minY] as [number, number]),
+    pressures: [],
+    simulatePressure: true,
+    ...extra,
+  };
+}
+
+/** Image skeleton referencing a BinaryFileData registered via ProposedChange.files. */
+export function imageSkeleton(
+  id: string,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  fileId: string,
+  extra: AnyEl = {},
+): AnyEl {
+  return { type: "image", id, x, y, width, height, fileId, status: "saved", scale: [1, 1], ...extra };
+}
+
+/** Translate skeletons by (dx,dy): shifts x/y only (points stay relative). */
+export function translateElements(elements: AnyEl[], dx: number, dy: number): AnyEl[] {
+  if (!dx && !dy) return elements;
+  return elements.map((el) => {
+    if (typeof el.x !== "number" || typeof el.y !== "number") return el;
+    return { ...el, x: el.x + dx, y: el.y + dy };
+  });
+}
+
+/** Axis-aligned bbox of skeleton elements (points-aware for line/freedraw/arrow). */
+export function elementsBBox(elements: AnyEl[]): { x: number; y: number; w: number; h: number } | null {
+  const live = elements.filter((e) => e && !e.isDeleted && typeof e.x === "number");
+  if (!live.length) return null;
+  let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+  for (const el of live) {
+    let ex1 = el.x, ey1 = el.y, ex2 = el.x + (el.width ?? 0), ey2 = el.y + (el.height ?? 0);
+    if (Array.isArray(el.points) && el.points.length) {
+      const xs = el.points.map((p: any) => el.x + (Array.isArray(p) ? p[0] : 0));
+      const ys = el.points.map((p: any) => el.y + (Array.isArray(p) ? p[1] : 0));
+      ex1 = Math.min(...xs); ex2 = Math.max(...xs);
+      ey1 = Math.min(...ys); ey2 = Math.max(...ys);
+    }
+    x1 = Math.min(x1, ex1); y1 = Math.min(y1, ey1);
+    x2 = Math.max(x2, ex2); y2 = Math.max(y2, ey2);
+  }
+  return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
 }
 
 export type TemplateId = "brainstorm" | "flowchart" | "kanban" | "retro" | "mindmap";

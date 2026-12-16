@@ -9,13 +9,16 @@ import { clusterElements, generateFlowchart, rewriteNote, summarizeText, type Ca
 import {
   applyStrokeWidthToElements,
   boundArrowSkeleton,
+  elementsBBox,
   frameSkeleton,
   linkBoundElements,
+  restoreArrowBindings,
   nextUid,
   parseCanvas,
   sanitizeId,
   serializeCanvas,
   stickySkeleton,
+  translateElements,
 } from "@/lib/canvasElements";
 import AiCommandPalette, { type AiActionId } from "@/components/AiCommandPalette";
 import ConfirmDialog from "@/components/ConfirmDialog";
@@ -32,6 +35,9 @@ import { runAgentTurn, AgentActionJsonSchema, type AgentStep } from "@/lib/copil
 import { clusterInkBlocks, InkReadingJsonSchema, strokesHash, transcribeBlocks, type InkBlockResult } from "@/lib/copilot/handwriting";
 import { getCanvasImage as getCanvasImageTool, subsetElements, domDownscale, type CanvasScope, type ViewportState } from "@/lib/copilot/vision";
 import type { ToolContext, ToolExecutors, ToolResult } from "@/lib/copilot/tools";
+import { describeScene } from "@/lib/copilot/perception";
+import { findFreeSpace } from "@/lib/copilot/diagram/layout";
+import { applyEditOp } from "@/lib/copilot/editTools";
 import { SkillsBar, SkillChip } from "@/components/SkillsBar";
 import {
   Download,
@@ -289,9 +295,26 @@ export default function App() {
   // current scene (apply replaces the scene with the full element list).
   const materializeSkillChange = useCallback((change: ProposedChange): ProposedChange => {
     if (!change.elements?.length) return change;
-    const els = linkBoundElements(
-      convertToExcalidrawElements(change.elements as any[], { regenerateIds: false }) as any[],
-    );
+    let els = linkBoundElements(
+      restoreArrowBindings(
+        convertToExcalidrawElements(change.elements as any[], { regenerateIds: false }) as any[],
+        change.elements as any[],
+      ),
+    ) as any[];
+    // Stage 4 placement: if the new diagram would collide with existing
+    // content, shift it to free space near its anchor (right, then down).
+    const bbox = elementsBBox(els);
+    if (bbox && (bbox.w > 0 || bbox.h > 0)) {
+      const existing = (elementsRef.current as any[])
+        .filter((e) => e && !e.isDeleted && e.type !== "frame" && typeof e.x === "number")
+        .map((e) => ({ x: e.x, y: e.y, w: e.width ?? 0, h: e.height ?? 0 }));
+      if (existing.length) {
+        const free = findFreeSpace(existing, { x: bbox.x, y: bbox.y }, bbox.w, bbox.h);
+        const dx = Math.round(free.x - bbox.x);
+        const dy = Math.round(free.y - bbox.y);
+        if (dx || dy) els = translateElements(els, dx, dy) as any[];
+      }
+    }
     return { ...change, elements: [...elementsRef.current, ...els] };
   }, []);
 
@@ -343,11 +366,22 @@ export default function App() {
       // rejects images on text models with a clear message).
       const canvasImage =
         skill.id === "canvas" ? await captureCanvasDataUrl().catch(() => null) : null;
+      // Stage 4: the canvas skill gets a compact scene summary so
+      // "continue this diagram" can append without duplicating ids.
+      const skillContext =
+        skill.id === "canvas"
+          ? {
+              ...context,
+              sceneSummary: JSON.stringify(
+                describeScene({ elements: elementsRef.current as any[], note, boardName: boards.find((b) => b.id === activeId)?.name ?? "" }),
+              ),
+            }
+          : context;
       const input = {
         skill,
         mode: routeMode,
         message,
-        context,
+        context: skillContext,
         boardId: activeId,
         llm: (prompt: string) => llmCompleteText(prompt, undefined, { temperature: 0.4 }),
         llmStructured: (prompt: string, schema: unknown, image?: string) =>
@@ -427,6 +461,7 @@ export default function App() {
   );
 
   const delegateOutcomeRef = useRef<SkillRunOutcome | null>(null);
+  const editChangeRef = useRef<ProposedChange | null>(null);
   const inkResultsRef = useRef<InkBlockResult[]>([]);
 
   const refreshInkItems = useCallback(async () => {
@@ -543,6 +578,17 @@ export default function App() {
           text: `Skill "${out.skillName}" ran (badge ${out.badge}, repairs ${out.repairs}). Its proposal is presented to the user for review — nothing has been applied yet.${out.message ? ` Skill note: ${out.message}` : ""} Tell the user the proposal is ready for their review.`,
         };
       },
+      editElements: async (op, ctx) => {
+        const result = applyEditOp(ctx.elements as any[], op);
+        editChangeRef.current = {
+          label: `Edit: ${op.op}`,
+          elements: result.elements,
+          summary: result.summary,
+        };
+        return {
+          text: `${result.summary} A proposal with this edit is shown to the user for review — it has NOT been applied yet${op.op === "delete" ? " (delete always needs explicit confirmation)" : ""}. Tell the user the proposal is ready.`,
+        };
+      },
     }),
     [exportElementsPng, runHandwriting, executeSkillRun],
   );
@@ -555,6 +601,7 @@ export default function App() {
       onTool: (label: string) => void,
     ): Promise<CopilotRunOutcome> => {
       delegateOutcomeRef.current = null;
+      editChangeRef.current = null;
       const ctx = buildToolContext(signal);
       const exec = toolExecutors();
       const result = await runAgentTurn(message, history, ctx, exec, {
@@ -573,6 +620,8 @@ export default function App() {
         repairs: result.repairs,
         summary: result.summary,
         outcome: delegateOutcomeRef.current,
+        change: editChangeRef.current ?? undefined,
+        changeKind: editChangeRef.current ? "edit" : undefined,
       };
     },
     [buildToolContext, toolExecutors],
@@ -1000,7 +1049,9 @@ export default function App() {
   const insertSkeletons = useCallback((skeletons: any[]) => {
     const apiObj = apiRef.current;
     if (!apiObj) throw new Error("Canvas is not ready yet");
-    const els = linkBoundElements(convertToExcalidrawElements(skeletons, { regenerateIds: false }) as any[]);
+    const els = linkBoundElements(
+      restoreArrowBindings(convertToExcalidrawElements(skeletons, { regenerateIds: false }) as any[], skeletons),
+    );
     apiObj.updateScene({ elements: [...elementsRef.current, ...els] });
     apiObj.scrollToContent();
   }, []);
@@ -1330,7 +1381,7 @@ export default function App() {
         skeletons.push(boundArrowSkeleton(a, b, `fc-${uid}-arrow-${seenArrows.size}`));
       }
       const els = linkBoundElements(
-        convertToExcalidrawElements(skeletons, { regenerateIds: false }) as any[],
+        restoreArrowBindings(convertToExcalidrawElements(skeletons, { regenerateIds: false }) as any[], skeletons),
       );
       return {
         label: "Generate Flowchart",
@@ -1388,6 +1439,9 @@ export default function App() {
       undoStackRef.current.push(before);
       setUndoTick((t) => t + 1);
       try {
+        if (proposed.files && Object.keys(proposed.files).length) {
+          apiRef.current?.addFiles?.(Object.values(proposed.files) as any[]);
+        }
         if (proposed.elements) {
           apiRef.current?.updateScene({ elements: proposed.elements as any });
           elementsRef.current = proposed.elements as any[];
@@ -1434,6 +1488,19 @@ export default function App() {
       await applyProposedChange(materializeSkillChange(change), captureSnapshot());
     },
     [applyProposedChange, materializeSkillChange, captureSnapshot],
+  );
+
+  // Stage 4 edit-tool changes are already-converted FULL element lists —
+  // classify/apply them directly (no skeleton materialization/append).
+  const classifyDirectChange = useCallback(
+    (change: ProposedChange) => classifyChange(captureSnapshot(), change),
+    [captureSnapshot],
+  );
+  const applyDirectChange = useCallback(
+    async (change: ProposedChange) => {
+      await applyProposedChange(change, captureSnapshot());
+    },
+    [applyProposedChange, captureSnapshot],
   );
 
   const getCanvasItems = useCallback(
@@ -2249,6 +2316,8 @@ export default function App() {
             skillOptions={skillOptions}
             runSkill={executeSkillRun}
             runCopilot={runCopilotTurn}
+            applyEditChange={applyDirectChange}
+            classifyEditChange={classifyDirectChange}
             classifyChange={classifyChatChange}
             applyChange={applyChatChange}
             undoLastAi={() => void doUndo()}

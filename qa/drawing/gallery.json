@@ -1,0 +1,407 @@
+{
+  "cases": [
+    {
+      "id": "01-ml-flowchart",
+      "title": "Learning ML flowchart (Stage 0 regression)",
+      "prompt": "Draw a flowchart of learning machine learning: collect data, clean it, split train/test, train the model, evaluate accuracy. If accuracy is good, deploy it; otherwise tune hyperparameters and train again.",
+      "spec": {
+        "kind": "flowchart",
+        "title": "Learning ML",
+        "nodes": [
+          { "id": "start", "label": "Start", "shape": "start" },
+          { "id": "collect", "label": "Collect data", "shape": "process" },
+          { "id": "clean", "label": "Clean data", "shape": "process" },
+          { "id": "split", "label": "Split train/test", "shape": "process" },
+          { "id": "train", "label": "Train model", "shape": "process" },
+          { "id": "eval", "label": "Evaluate accuracy", "shape": "io" },
+          { "id": "ok", "label": "Accuracy good?", "shape": "decision" },
+          { "id": "tune", "label": "Tune hyperparameters", "shape": "process" },
+          { "id": "deploy", "label": "Deploy model", "shape": "process" },
+          { "id": "end", "label": "End", "shape": "end" }
+        ],
+        "edges": [
+          { "from": "start", "to": "collect" },
+          { "from": "collect", "to": "clean" },
+          { "from": "clean", "to": "split" },
+          { "from": "split", "to": "train" },
+          { "from": "train", "to": "eval" },
+          { "from": "eval", "to": "ok" },
+          { "from": "ok", "to": "deploy", "label": "yes" },
+          { "from": "deploy", "to": "end" },
+          { "from": "ok", "to": "tune", "label": "no" },
+          { "from": "tune", "to": "train" }
+        ]
+      }
+    },
+    {
+      "id": "02-mindmap-photosynthesis",
+      "title": "Mindmap: Photosynthesis",
+      "prompt": "Make a mind map about photosynthesis with branches for inputs, process, outputs and importance.",
+      "spec": {
+        "kind": "mindmap",
+        "title": "Photosynthesis",
+        "root": "Photosynthesis",
+        "branches": [
+          { "label": "Inputs", "items": ["Sunlight", "CO2", "Water"] },
+          { "label": "Process", "items": ["Chlorophyll absorbs light", "Splits water", "Makes glucose"] },
+          { "label": "Outputs", "items": ["Glucose", "Oxygen"] },
+          { "label": "Importance", "items": ["Oxygen for breathing", "Base of food chains"] }
+        ]
+      }
+    },
+    {
+      "id": "03-sequence-api",
+      "title": "Sequence: API request lifecycle",
+      "prompt": "Draw a sequence diagram of an API request: Client calls Gateway, Gateway checks Auth, Auth replies, Gateway calls Service, Service queries Database.",
+      "spec": {
+        "kind": "sequence",
+        "title": "API request lifecycle",
+        "actors": ["Client", "Gateway", "Auth", "Service", "Database"],
+        "messages": [
+          { "from": 0, "to": 1, "label": "GET /orders" },
+          { "from": 1, "to": 2, "label": "validate token" },
+          { "from": 2, "to": 1, "label": "token ok" },
+          { "from": 1, "to": 3, "label": "fetch orders" },
+          { "from": 3, "to": 4, "label": "SELECT orders" },
+          { "from": 4, "to": 3, "label": "rows" },
+          { "from": 3, "to": 1, "label": "orders JSON" },
+          { "from": 1, "to": 0, "label": "200 OK" }
+        ]
+      }
+    },
+    {
+      "id": "04-er-blog",
+      "title": "ER diagram: blog schema",
+      "prompt": "Draw an ER diagram for a blog: User writes Post, Post has Comment and Tag.",
+      "spec": {
+        "kind": "er",
+        "title": "Blog schema",
+        "entities": [
+          { "name": "User", "fields": ["id", "name", "email"] },
+          { "name": "Post", "fields": ["id", "title", "body"] },
+          { "name": "Comment", "fields": ["id", "text"] },
+          { "name": "Tag", "fields": ["id", "label"] }
+        ],
+        "relations": [
+          { "from": "User", "to": "Post", "label": "writes" },
+          { "from": "Post", "to": "Comment", "label": "has" },
+          { "from": "User", "to": "Comment", "label": "authors" },
+          { "from": "Post", "to": "Tag", "label": "tagged" }
+        ]
+      }
+    },
+    {
+      "id": "05-class-library",
+      "title": "Class diagram: library system",
+      "prompt": "Draw a class diagram for a library: Member borrows Book through Loan. Show key attributes and methods.",
+      "spec": {
+        "kind": "class",
+        "title": "Library system",
+        "classes": [
+          { "name": "Book", "attributes": ["isbn", "title"], "methods": ["borrow()", "return()"] },
+          { "name": "Member", "attributes": ["id", "name"], "methods": ["checkout()"] },
+          { "name": "Loan", "attributes": ["dueDate"], "methods": ["extend()"] }
+        ],
+        "relations": [
+          { "from": "Member", "to": "Loan", "label": "takes" },
+          { "from": "Loan", "to": "Book", "label": "for" }
+        ]
+      }
+    },
+    {
+      "id": "06-org-company",
+      "title": "Org chart: company",
+      "prompt": "Draw an org chart: CEO on top, CTO and CFO below, with Engineering and Product under CTO, Finance and Legal under CFO.",
+      "spec": {
+        "kind": "org",
+        "title": "Company org chart",
+        "root": {
+          "label": "CEO",
+          "children": [
+            { "label": "CTO", "children": [{ "label": "Engineering" }, { "label": "Product" }] },
+            { "label": "CFO", "children": [{ "label": "Finance" }, { "label": "Legal" }] }
+          ]
+        }
+      }
+    },
+    {
+      "id": "07-timeline-ww2",
+      "title": "Timeline: WWII key events",
+      "prompt": "Make a timeline of key WWII events: Germany invades Poland 1939, Pearl Harbor 1941, Midway 1942, D-Day 1944, VE Day and VJ Day 1945.",
+      "spec": {
+        "kind": "timeline",
+        "title": "WWII key events",
+        "events": [
+          { "label": "Germany invades Poland", "date": "1939" },
+          { "label": "Pearl Harbor attacked", "date": "1941" },
+          { "label": "Battle of Midway", "date": "1942" },
+          { "label": "D-Day landings", "date": "1944" },
+          { "label": "VE Day", "date": "1945" },
+          { "label": "VJ Day", "date": "1945" }
+        ]
+      }
+    },
+    {
+      "id": "08-gantt-launch",
+      "title": "Gantt: product launch plan",
+      "prompt": "Draw a Gantt chart for a product launch over 12 weeks: research weeks 1-3, design 2-5, build 4-9, testing 8-11, launch 12.",
+      "spec": {
+        "kind": "gantt",
+        "title": "Product launch plan",
+        "tasks": [
+          { "label": "Research", "start": 0, "end": 3, "progress": 1 },
+          { "label": "Design", "start": 1, "end": 5, "progress": 0.8 },
+          { "label": "Build", "start": 3, "end": 9, "progress": 0.4 },
+          { "label": "Testing", "start": 7, "end": 11, "progress": 0 },
+          { "label": "Launch", "start": 11, "end": 12, "progress": 0 }
+        ]
+      }
+    },
+    {
+      "id": "09-kanban-sprint",
+      "title": "Kanban: sprint board",
+      "prompt": "Make a kanban board with columns Backlog, In Progress, Review, Done and a few cards in each.",
+      "spec": {
+        "kind": "kanban",
+        "title": "Sprint board",
+        "columns": [
+          { "title": "Backlog", "cards": ["Add dark mode", "Write docs"] },
+          { "title": "In Progress", "cards": ["Fix login bug"] },
+          { "title": "Review", "cards": ["Search ranking"] },
+          { "title": "Done", "cards": ["Ship v1.2"] }
+        ]
+      }
+    },
+    {
+      "id": "10-table-planets",
+      "title": "Table: planets",
+      "prompt": "Draw a table of the first four planets with distance from Sun and one fun fact each.",
+      "spec": {
+        "kind": "table",
+        "title": "Inner planets",
+        "headers": ["Planet", "Distance (M km)", "Fact"],
+        "rows": [
+          ["Mercury", "58", "Smallest planet"],
+          ["Venus", "108", "Hottest planet"],
+          ["Earth", "150", "Only known life"],
+          ["Mars", "228", "Tallest volcano"]
+        ]
+      }
+    },
+    {
+      "id": "11-tree-filesystem",
+      "title": "Tree: filesystem",
+      "prompt": "Draw a tree of a filesystem: home contains Documents, Pictures and Code folders, with files inside.",
+      "spec": {
+        "kind": "tree",
+        "title": "Filesystem",
+        "root": {
+          "label": "home",
+          "children": [
+            { "label": "Documents", "children": [{ "label": "resume.pdf" }, { "label": "notes.txt" }] },
+            { "label": "Pictures", "children": [{ "label": "cat.jpg" }] },
+            { "label": "Code", "children": [{ "label": "app.ts" }, { "label": "whiteboard" }] }
+          ]
+        }
+      }
+    },
+    {
+      "id": "12-graph-social",
+      "title": "Graph: small friend network",
+      "prompt": "Draw a graph of a friend network: Ana, Ben, Cy, Dee with friendship links between them.",
+      "spec": {
+        "kind": "graph",
+        "title": "Friend network",
+        "nodes": [
+          { "id": "ana", "label": "Ana" },
+          { "id": "ben", "label": "Ben" },
+          { "id": "cy", "label": "Cy" },
+          { "id": "dee", "label": "Dee" }
+        ],
+        "edges": [
+          { "from": "ana", "to": "ben" },
+          { "from": "ana", "to": "cy" },
+          { "from": "ben", "to": "cy" },
+          { "from": "cy", "to": "dee" },
+          { "from": "ben", "to": "dee" }
+        ]
+      }
+    },
+    {
+      "id": "13-venn-pets",
+      "title": "Venn: cats vs dogs",
+      "prompt": "Draw a two-set Venn diagram comparing cats and dogs as pets.",
+      "spec": {
+        "kind": "venn",
+        "title": "Cats vs Dogs",
+        "sets": [{ "label": "Cats" }, { "label": "Dogs" }]
+      }
+    },
+    {
+      "id": "14-concept-water-cycle",
+      "title": "Concept map: water cycle",
+      "prompt": "Draw a concept map of the water cycle: Sun heats Ocean, evaporation rises, clouds condense, rain falls, water collects back in lakes and rivers.",
+      "spec": {
+        "kind": "concept",
+        "title": "Water cycle",
+        "nodes": [
+          { "id": "sun", "label": "Sun" },
+          { "id": "ocean", "label": "Ocean" },
+          { "id": "evap", "label": "Evaporation" },
+          { "id": "cloud", "label": "Clouds" },
+          { "id": "rain", "label": "Rain" },
+          { "id": "collect", "label": "Collection" }
+        ],
+        "edges": [
+          { "from": "sun", "to": "ocean", "label": "heats" },
+          { "from": "ocean", "to": "evap", "label": "rises as" },
+          { "from": "evap", "to": "cloud", "label": "condenses into" },
+          { "from": "cloud", "to": "rain", "label": "falls as" },
+          { "from": "rain", "to": "collect", "label": "fills" },
+          { "from": "collect", "to": "ocean", "label": "flows back to" }
+        ]
+      }
+    },
+    {
+      "id": "15-matrix-swot",
+      "title": "Matrix: SWOT analysis",
+      "prompt": "Draw a SWOT matrix for a small coffee shop.",
+      "spec": {
+        "kind": "matrix",
+        "title": "SWOT: coffee shop",
+        "rows": ["Internal", "External"],
+        "cols": ["Helpful", "Harmful"],
+        "cells": [
+          ["Loyal customers", "High rent"],
+          ["New cafe chain nearby", "Tourist season"]
+        ]
+      }
+    },
+    {
+      "id": "16-cycle-pdca",
+      "title": "Cycle: PDCA improvement loop",
+      "prompt": "Draw a PDCA cycle: Plan, Do, Check, Act repeating.",
+      "spec": {
+        "kind": "cycle",
+        "title": "PDCA cycle",
+        "steps": ["Plan", "Do", "Check", "Act"]
+      }
+    },
+    {
+      "id": "17-plot-quadratic",
+      "title": "Plot: quadratic with roots",
+      "prompt": "Plot y = x^2 - 3x + 2 for x from -1 to 4.",
+      "spec": {
+        "kind": "plot",
+        "title": "y = x^2 - 3x + 2",
+        "functions": [{ "expr": "x^2-3*x+2", "label": "x^2-3x+2" }],
+        "xMin": -1,
+        "xMax": 4,
+        "yMin": -2,
+        "yMax": 6
+      }
+    },
+    {
+      "id": "18-plot-trig",
+      "title": "Plot: sine and cosine",
+      "prompt": "Plot sin(x) and cos(x) together for x from 0 to 6.28.",
+      "spec": {
+        "kind": "plot",
+        "title": "sin(x) and cos(x)",
+        "functions": [
+          { "expr": "sin(x)", "label": "sin(x)" },
+          { "expr": "cos(x)", "label": "cos(x)" }
+        ],
+        "xMin": 0,
+        "xMax": 6.28,
+        "yMin": -1.2,
+        "yMax": 1.2
+      }
+    },
+    {
+      "id": "19-chart-bar-sales",
+      "title": "Chart: quarterly sales (bar)",
+      "prompt": "Draw a bar chart of quarterly sales: Q1 120, Q2 190, Q3 150, Q4 240.",
+      "spec": {
+        "kind": "chart",
+        "title": "Quarterly sales",
+        "chartType": "bar",
+        "labels": ["Q1", "Q2", "Q3", "Q4"],
+        "values": [120, 190, 150, 240]
+      }
+    },
+    {
+      "id": "20-chart-pie-budget",
+      "title": "Chart: budget allocation (pie)",
+      "prompt": "Draw a pie chart of a monthly budget: Rent 900, Food 400, Transport 150, Fun 250.",
+      "spec": {
+        "kind": "chart",
+        "title": "Monthly budget",
+        "chartType": "pie",
+        "labels": ["Rent", "Food", "Transport", "Fun"],
+        "values": [900, 400, 150, 250]
+      }
+    },
+    {
+      "id": "21-chart-line-temp",
+      "title": "Chart: temperature over months (line)",
+      "prompt": "Draw a line chart of average temperature by month: Jan 2, Mar 8, May 15, Jul 22, Sep 16, Nov 7.",
+      "spec": {
+        "kind": "chart",
+        "title": "Average temperature",
+        "chartType": "line",
+        "labels": ["Jan", "Mar", "May", "Jul", "Sep", "Nov"],
+        "values": [2, 8, 15, 22, 16, 7]
+      }
+    },
+    {
+      "id": "22-chart-scatter",
+      "title": "Chart: height vs weight (scatter)",
+      "prompt": "Draw a scatter plot of height vs weight with points (150,50), (160,58), (170,68), (180,78), (190,88).",
+      "spec": {
+        "kind": "chart",
+        "title": "Height vs weight",
+        "chartType": "scatter",
+        "points": [
+          { "x": 150, "y": 50 },
+          { "x": 160, "y": 58 },
+          { "x": 170, "y": 68 },
+          { "x": 180, "y": 78 },
+          { "x": 190, "y": 88 }
+        ]
+      }
+    },
+    {
+      "id": "23-geometry-triangle",
+      "title": "Geometry: triangle ABC",
+      "prompt": "Draw triangle ABC with A at (0,0), B at (4,0), C at (1,3), and mark the angle at A.",
+      "spec": {
+        "kind": "geometry",
+        "title": "Triangle ABC",
+        "points": { "A": [0, 0], "B": [4, 0], "C": [1, 3] },
+        "segments": [["A", "B"], ["B", "C"], ["C", "A"]],
+        "angles": [{ "vertex": "A", "a": "B", "b": "C", "label": "A" }]
+      }
+    },
+    {
+      "id": "24-formula-quadratic",
+      "title": "Formula: quadratic formula",
+      "prompt": "Show the quadratic formula on the canvas as a typeset equation.",
+      "spec": {
+        "kind": "formula",
+        "title": "Quadratic formula",
+        "latex": "x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}"
+      }
+    },
+    {
+      "id": "25-illustration-house",
+      "title": "Illustration: simple house (SVG)",
+      "prompt": "Draw a simple vector picture of a house with a triangular roof, a door and two windows.",
+      "spec": {
+        "kind": "illustration",
+        "title": "A small house",
+        "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 160\"><rect x=\"40\" y=\"70\" width=\"120\" height=\"80\" fill=\"#f4a261\"/><polygon points=\"30,70 100,20 170,70\" fill=\"#e76f51\"/><rect x=\"90\" y=\"110\" width=\"22\" height=\"40\" fill=\"#264653\"/><rect x=\"55\" y=\"88\" width=\"24\" height=\"24\" fill=\"#e9c46a\"/><rect x=\"122\" y=\"88\" width=\"24\" height=\"24\" fill=\"#e9c46a\"/></svg>"
+      }
+    }
+  ]
+}

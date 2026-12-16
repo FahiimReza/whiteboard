@@ -149,6 +149,8 @@ export type SkillContext = {
   selection: string | null;
   /** Names of all boards (for wikilink / cross-board context). */
   boardNames: string[];
+  /** Compact scene-graph summary for diagram continuation (Stage 4; canvas skill only). */
+  sceneSummary?: string;
 };
 
 export type SkillResult = {

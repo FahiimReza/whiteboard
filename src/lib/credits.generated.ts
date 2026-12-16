@@ -3045,6 +3045,18 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "@dagrejs/dagre",
+    "version": "3.1.5",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
+    "name": "@dagrejs/graphlib",
+    "version": "4.1.0",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
     "name": "@emnapi/core",
     "version": "1.11.3",
     "license": "MIT",
@@ -3981,6 +3993,12 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "@types/dagre",
+    "version": "0.7.54",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
     "name": "@types/debug",
     "version": "4.1.13",
     "license": "MIT",
@@ -4173,6 +4191,12 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "@xmldom/xmldom",
+    "version": "0.9.12",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
     "name": "acorn",
     "version": "8.19.2",
     "license": "MIT",
@@ -4331,6 +4355,12 @@ export const CREDITS: Credit[] = [
   {
     "name": "comma-separated-tokens",
     "version": "2.0.3",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
+    "name": "commander",
+    "version": "13.1.0",
     "license": "MIT",
     "source": "npm"
   },
@@ -4776,6 +4806,12 @@ export const CREDITS: Credit[] = [
     "name": "eslint-visitor-keys",
     "version": "5.0.1",
     "license": "Apache-2.0",
+    "source": "npm"
+  },
+  {
+    "name": "esm",
+    "version": "3.2.25",
+    "license": "MIT",
     "source": "npm"
   },
   {
@@ -5409,6 +5445,12 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "mathjax-full",
+    "version": "3.2.1",
+    "license": "Apache-2.0",
+    "source": "npm"
+  },
+  {
     "name": "mathjs",
     "version": "12.4.3",
     "license": "Apache-2.0",
@@ -5514,6 +5556,12 @@ export const CREDITS: Credit[] = [
     "name": "mermaid",
     "version": "11.17.2",
     "license": "MIT",
+    "source": "npm"
+  },
+  {
+    "name": "mhchemparser",
+    "version": "4.2.1",
+    "license": "Apache-2.0",
     "source": "npm"
   },
   {
@@ -5700,6 +5748,12 @@ export const CREDITS: Credit[] = [
     "name": "minimatch",
     "version": "11.0.13",
     "license": "BlueOak-1.0.0",
+    "source": "npm"
+  },
+  {
+    "name": "mj-context-menu",
+    "version": "0.6.1",
+    "license": "Apache-2.0",
     "source": "npm"
   },
   {
@@ -6159,6 +6213,12 @@ export const CREDITS: Credit[] = [
     "source": "npm"
   },
   {
+    "name": "speech-rule-engine",
+    "version": "4.1.6",
+    "license": "Apache-2.0",
+    "source": "npm"
+  },
+  {
     "name": "stackblur-canvas",
     "version": "2.7.0",
     "license": "MIT",
@@ -6491,6 +6551,12 @@ export const CREDITS: Credit[] = [
   {
     "name": "why-is-node-running",
     "version": "3.2.1",
+    "license": "MIT",
+    "source": "npm"
+  },
+  {
+    "name": "wicked-good-xpath",
+    "version": "1.3.0",
     "license": "MIT",
     "source": "npm"
   },

@@ -48,6 +48,9 @@ export type CopilotRunOutcome = {
   repairs: number;
   summary: string | null;
   outcome: SkillRunOutcome | null;
+  /** Stage 4 edit-tool proposal (already-converted full element list). */
+  change?: ProposedChange;
+  changeKind?: "edit";
 };
 
 export type CanvasItemRef = { id: string; label: string; kind: string };
@@ -67,6 +70,9 @@ type Props = {
   ) => Promise<CopilotRunOutcome>;
   classifyChange: (change: ProposedChange) => ChangeClass;
   applyChange: (change: ProposedChange) => Promise<void>;
+  /** Stage 4: edit-tool changes apply/classify directly (no skeleton append). */
+  applyEditChange?: (change: ProposedChange) => Promise<void>;
+  classifyEditChange?: (change: ProposedChange) => ChangeClass;
   undoLastAi: () => void;
   canUndoAi: boolean;
   focusToken: number;
@@ -117,7 +123,7 @@ function attachedContextText(meta: MessageMeta): string {
 }
 
 export default function AiChatPanel(props: Props) {
-  const { boardId, boardNames, getContext, getCanvasItems, skillOptions, runSkill, runCopilot, classifyChange, applyChange, undoLastAi, canUndoAi, focusToken } = props;
+  const { boardId, boardNames, getContext, getCanvasItems, skillOptions, runSkill, runCopilot, classifyChange, applyChange, applyEditChange, classifyEditChange, undoLastAi, canUndoAi, focusToken } = props;
   const [convs, setConvs] = useState<ChatConversation[]>([]);
   const [activeConv, setActiveConv] = useState<ChatConversation | null>(null);
   const [messages, dispatch] = useReducer(chatReducer, [] as UiMessage[]);
@@ -440,22 +446,30 @@ export default function AiChatPanel(props: Props) {
               const outcome = cop.outcome;
               const proposals: StoredProposal[] = [];
               let additiveReasons: string[] | undefined;
-              if (outcome?.change) {
+              // Stage 4: an edit-tool proposal (cop.change) rides alongside
+              // skill delegations; it classifies/applies directly.
+              const rawChange = outcome?.change ?? cop.change;
+              const isEdit = cop.changeKind === "edit" && !!cop.change;
+              if (rawChange) {
                 const proposal: StoredProposal = {
-                  change: outcome.change,
-                  label: `${outcome.skillName} — ${outcome.badge}`,
-                  summary: outcome.message ?? "",
-                  badge: outcome.badge,
+                  change: rawChange,
+                  label: outcome?.change ? `${outcome.skillName} — ${outcome.badge}` : rawChange.label,
+                  summary: outcome?.change ? (outcome.message ?? "") : rawChange.summary,
+                  badge: outcome?.badge ?? "UNVERIFIED",
                   status: "pending",
+                  direct: isEdit || undefined,
                 };
-                if (applyMode === "auto") {
-                  const cls = classifyChange(outcome.change);
+                if (applyMode === "auto" && outcome?.change) {
+                  const cls = classifyChange(rawChange);
                   if (cls.additive) {
-                    await applyChange(outcome.change);
+                    await applyChange(rawChange);
                     proposal.status = "auto-applied";
                   } else {
                     additiveReasons = cls.reasons;
                   }
+                } else if (applyMode === "auto" && isEdit && classifyEditChange) {
+                  // Edits modify existing elements → never additive; surface why.
+                  additiveReasons = classifyEditChange(rawChange).reasons;
                 }
                 proposals.push(proposal);
               }
@@ -563,7 +577,7 @@ export default function AiChatPanel(props: Props) {
     const p = m.meta.proposals?.[index];
     if (!p || p.status !== "pending") return;
     try {
-      if (accept) await applyChange(p.change);
+      if (accept) await (p.direct && applyEditChange ? applyEditChange(p.change) : applyChange(p.change));
       const status = accept ? "accepted" : "rejected";
       const meta: MessageMeta = {
         ...m.meta,

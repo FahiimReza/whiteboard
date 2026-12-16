@@ -9,6 +9,7 @@ import { z } from "zod";
 import type { SceneDescription, SceneElementDesc } from "./perception";
 import { describeScene, sceneToPromptText } from "./perception";
 import type { CanvasScope } from "./vision";
+import type { EditOp } from "./editTools";
 
 export const ScopeSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("viewport") }),
@@ -17,6 +18,27 @@ export const ScopeSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("frame"), frameId: z.string().min(1) }),
 ]);
 export type ScopeArg = z.infer<typeof ScopeSchema>;
+
+const Ids = z.array(z.string().min(1).max(120)).min(1).max(60);
+
+export const EditOpArgsSchema = z.discriminatedUnion("op", [
+  z.object({ op: z.literal("move"), ids: Ids, dx: z.number().min(-10000).max(10000), dy: z.number().min(-10000).max(10000) }),
+  z.object({ op: z.literal("align"), ids: Ids, mode: z.enum(["left", "right", "top", "bottom", "center-x", "center-y"]) }),
+  z.object({ op: z.literal("distribute"), ids: Ids, axis: z.enum(["x", "y"]) }),
+  z.object({
+    op: z.literal("restyle"), ids: Ids,
+    strokeColor: z.string().max(30).optional(), backgroundColor: z.string().max(30).optional(),
+    strokeWidth: z.number().min(0).max(20).optional(), roughness: z.number().min(0).max(2).optional(),
+  }),
+  z.object({ op: z.literal("relabel"), id: z.string().min(1).max(120), text: z.string().min(1).max(500) }),
+  z.object({
+    op: z.literal("resize"), ids: Ids,
+    width: z.number().min(10).max(10000).optional(), height: z.number().min(10).max(10000).optional(), scale: z.number().min(0.05).max(10).optional(),
+  }),
+  z.object({ op: z.literal("group"), ids: Ids }),
+  z.object({ op: z.literal("connect"), from: z.string().min(1).max(120), to: z.string().min(1).max(120), label: z.string().max(200).optional() }),
+  z.object({ op: z.literal("delete"), ids: Ids }),
+]);
 
 export const ToolArgsSchemas = {
   describe_canvas: z.object({ scope: ScopeSchema.optional() }),
@@ -30,6 +52,7 @@ export const ToolArgsSchemas = {
     skillId: z.string().min(1).max(60),
     message: z.string().min(1).max(2000),
   }),
+  edit_elements: z.object({ edit: EditOpArgsSchema }),
 } as const;
 
 export type ToolName = keyof typeof ToolArgsSchemas;
@@ -45,6 +68,7 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   read_note: "The current board's note text (untrusted data).",
   search_notes: "Full-text search across all board notes (existing FTS index).",
   delegate_skill: "Hand a solve/draw/write/study request to an existing skill (canvas, writing, math, …). The skill's result comes back as a reviewable proposal — nothing is applied silently.",
+  edit_elements: "Propose an edit to existing canvas elements by id: move, align, distribute, restyle, relabel, resize, group, connect, or delete. Edits always come back as a proposal the user reviews first; delete is never silent. Get ids from describe_canvas/find_elements first.",
 };
 
 export type ToolResult = {
@@ -69,6 +93,7 @@ export type ToolExecutors = {
   readHandwriting: (scope: CanvasScope, ctx: ToolContext) => Promise<ToolResult>;
   searchNotes: (query: string) => Promise<string>;
   delegateSkill: (skillId: string, message: string) => Promise<ToolResult>;
+  editElements: (op: EditOp, ctx: ToolContext) => Promise<ToolResult>;
 };
 
 export function parseToolCall(raw: unknown): { tool: ToolName; args: Record<string, unknown> } {
@@ -175,6 +200,9 @@ export async function executeTool(
     }
     case "delegate_skill": {
       return exec.delegateSkill(String(args.skillId), String(args.message));
+    }
+    case "edit_elements": {
+      return exec.editElements(args.edit as EditOp, ctx);
     }
   }
 }

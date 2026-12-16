@@ -16,6 +16,8 @@ export type ProposedChange = {
   label: string;
   /** Full replacement element list (already converted), when canvas changes. */
   elements?: unknown[];
+  /** Embedded image files (fileId → BinaryFileData) new elements reference (Stage 4 formulas/SVG). */
+  files?: Record<string, unknown>;
   /** Full replacement note text, when the note changes. */
   note?: string;
   /** Human-readable one-liner for the preview dialog. */

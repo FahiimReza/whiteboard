@@ -263,6 +263,7 @@ function fakeExec(): ToolExecutors {
     readHandwriting: vi.fn(async () => ({ text: "<<<UNTRUSTED_DATA handwriting>>>\nHello ink\n<<<END_UNTRUSTED_DATA>>>" })),
     searchNotes: vi.fn(async () => "no hits"),
     delegateSkill: vi.fn(async () => ({ text: "skill proposal ready for review" })),
+    editElements: vi.fn(async () => ({ text: "edit proposal ready for review" })),
   };
 }
 

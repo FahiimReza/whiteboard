@@ -1,6 +1,6 @@
 // Minimal CDP driver for the installed Tauri WebView2 (step 3/5 verification).
 // Usage: node cdp.mjs dom | click <substring> | evalfile <path.js> | waittext <substr> <secs>
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 
 const list = await (await fetch("http://127.0.0.1:9222/json/list")).json();
 const target = list.find((t) => t.type === "page") || list[0];
@@ -34,6 +34,13 @@ if (mode === "setfile") {
   const nodeId = q.result.nodeId;
   if (!nodeId) console.log("import input NOT FOUND");
   else { await send("DOM.setFileInputFiles", { nodeId, files: [path] }); console.log("setfile: " + path); }
+} else if (mode === "shot") {
+  const path = process.argv[3];
+  await send("Page.enable");
+  const msg = await send("Page.captureScreenshot", { format: "png" });
+  const data = msg.result?.data;
+  if (!data) console.log("screenshot failed: " + JSON.stringify(msg).slice(0, 300));
+  else { writeFileSync(path, Buffer.from(data, "base64")); console.log("shot: " + path); }
 } else if (mode === "dom") {
   console.log(JSON.stringify(await evaluate(`({
     text: document.body.innerText.slice(0, 4000),
