@@ -104,7 +104,7 @@ import { analyzeContinue, continuePrompt } from "@/lib/agent/continue";
 import { hasAsked, markAsked } from "@/lib/agent/orchestrator";
 import { classifyQuestion } from "@/lib/agent/classify";
 import { loadStoredSkills, mergeStoredSkills } from "@/lib/agent/custom";
-import type { Mode, SkillResult } from "@/lib/agent/types";
+import type { Mode, SkillContext, SkillResult } from "@/lib/agent/types";
 
 /** Native save-dialog export (#1): asks the user where to save (defaulting
  * to the Downloads folder), then writes via the scoped fs plugin. Browser
@@ -368,7 +368,7 @@ export default function App() {
         skill.id === "canvas" ? await captureCanvasDataUrl().catch(() => null) : null;
       // Stage 4: the canvas skill gets a compact scene summary so
       // "continue this diagram" can append without duplicating ids.
-      const skillContext =
+      let skillContext: SkillContext =
         skill.id === "canvas"
           ? {
               ...context,
@@ -377,6 +377,21 @@ export default function App() {
               ),
             }
           : context;
+      // Stage 5: the math skill gets confirmed/unconfirmed ink transcriptions
+      // so handwritten working can be the problem source (with the Stage 3
+      // confirmation gate applied inside the skill).
+      if (skill.id === "math") {
+        const rows = await api.getInkTranscriptions(activeId).catch(() => [] as InkTranscription[]);
+        skillContext = {
+          ...skillContext,
+          inkSteps: rows.map((r) => ({
+            text: r.corrected_text ?? r.text,
+            confirmed:
+              r.corrected_text != null ||
+              !(((r.confidence != null && r.confidence < 0.85) || !!r.latex)),
+          })),
+        };
+      }
       const input = {
         skill,
         mode: routeMode,

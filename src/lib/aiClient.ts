@@ -64,6 +64,7 @@ export async function llmComplete(
     min_p?: number;
     presence_penalty?: number;
     max_tokens?: number;
+    thinking?: string;
   } = {},
 ): Promise<string> {
   await requireVision(opts.image);
@@ -87,6 +88,7 @@ export async function llmComplete(
         ...(opts.min_p !== undefined ? { min_p: opts.min_p } : {}),
         ...(opts.presence_penalty !== undefined ? { presence_penalty: opts.presence_penalty } : {}),
         ...(opts.max_tokens !== undefined ? { max_tokens: opts.max_tokens } : {}),
+        ...(opts.thinking === "off" ? { chat_template_kwargs: { enable_thinking: false } } : {}),
       }),
       signal: ctrl.signal,
     });
@@ -131,7 +133,7 @@ export async function llmCompleteText(
  */
 export async function llmStream(
   prompt: string,
-  opts: { signal?: AbortSignal; onToken?: (accumulated: string) => void; image?: string } = {},
+  opts: { signal?: AbortSignal; onToken?: (accumulated: string) => void; image?: string; thinking?: string } = {},
 ): Promise<string> {
   await requireVision(opts.image);
   const [port, token] = await llmEndpoint();
@@ -145,6 +147,7 @@ export async function llmStream(
         messages: [{ role: "user", content: userContent(prompt, opts.image) }],
         stream: true,
         temperature: 0.3,
+        ...(opts.thinking === "off" ? { chat_template_kwargs: { enable_thinking: false } } : {}),
       }),
       signal: opts.signal,
     });
@@ -251,6 +254,10 @@ export function samplingFromSettings(s: ModelSettings | undefined | null): Sampl
   if (typeof s.top_k === "number") out.top_k = s.top_k;
   if (typeof s.min_p === "number") out.min_p = s.min_p;
   if (typeof s.presence_penalty === "number") out.presence_penalty = s.presence_penalty;
+  if (typeof s.thinking === "string" && s.thinking.trim() !== "") out.thinking = s.thinking;
+  // Per-model token cap (Stage 5): the reasoning budget doubles as the
+  // completion cap so a thinking model can't wander unbounded.
+  if (typeof s.reasoning_budget === "number" && s.reasoning_budget > 0) out.max_tokens = s.reasoning_budget;
   return out;
 }
 
@@ -263,7 +270,17 @@ export type SamplingOpts = {
   presence_penalty?: number;
   frequency_penalty?: number;
   max_tokens?: number;
+  thinking?: string;
 };
+
+/**
+ * Chat-template thinking toggle fields (Stage 5): only "off" sends
+ * `chat_template_kwargs.enable_thinking=false`; "on"/absent keeps the
+ * server/template default untouched. Pure — unit-tested directly.
+ */
+export function thinkingFields(o: SamplingOpts): Record<string, unknown> {
+  return o.thinking === "off" ? { chat_template_kwargs: { enable_thinking: false } } : {};
+}
 
 function samplingFields(o: SamplingOpts): Record<string, number> {
   const out: Record<string, number> = {};
@@ -305,6 +322,7 @@ export async function llmChat(
         messages: buildWireMessages(turns, vision),
         temperature: opts.sampling?.temperature ?? 0.3,
         ...samplingFields(opts.sampling ?? {}),
+        ...thinkingFields(opts.sampling ?? {}),
       }),
       signal: ctrl.signal,
     });
@@ -353,6 +371,7 @@ export async function llmStreamChat(
         stream: true,
         temperature: opts.sampling?.temperature ?? 0.3,
         ...samplingFields(opts.sampling ?? {}),
+        ...thinkingFields(opts.sampling ?? {}),
       }),
       signal: opts.signal,
     });

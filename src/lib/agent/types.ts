@@ -151,6 +151,9 @@ export type SkillContext = {
   boardNames: string[];
   /** Compact scene-graph summary for diagram continuation (Stage 4; canvas skill only). */
   sceneSummary?: string;
+  /** Handwriting transcriptions on this board (Stage 5 math gate; math skill only).
+   *  `confirmed` = user-corrected, or read with high confidence and no LaTeX ambiguity. */
+  inkSteps?: { text: string; confirmed: boolean }[];
 };
 
 export type SkillResult = {

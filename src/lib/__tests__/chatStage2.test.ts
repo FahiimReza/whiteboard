@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildWireMessages, samplingFromSettings } from "../aiClient";
+import { buildWireMessages, samplingFromSettings, thinkingFields } from "../aiClient";
 import { classifyChange, type BoardSnapshot, type ProposedChange } from "../aiChange";
 import { chatReducer, messagesFromDb, parseMeta, stringifyMeta, type UiMessage } from "../chatState";
 import { buildBackup, parseBackup, serializeBackup } from "../backup";
@@ -43,6 +43,20 @@ describe("samplingFromSettings", () => {
     expect(samplingFromSettings(undefined)).toEqual({});
     expect(samplingFromSettings(null)).toEqual({});
     expect(samplingFromSettings({})).toEqual({});
+  });
+
+  it("Stage 5: thinking toggle + reasoning_budget token cap pass through", () => {
+    expect(samplingFromSettings({ thinking: "off", reasoning_budget: 4096 })).toEqual({ thinking: "off", max_tokens: 4096 });
+    expect(samplingFromSettings({ thinking: "on", reasoning_budget: 0 })).toEqual({ thinking: "on" });
+    expect(samplingFromSettings({ thinking: "  " })).toEqual({});
+  });
+});
+
+describe("thinkingFields (Stage 5)", () => {
+  it("only 'off' sends enable_thinking=false", () => {
+    expect(thinkingFields({ thinking: "off" })).toEqual({ chat_template_kwargs: { enable_thinking: false } });
+    expect(thinkingFields({ thinking: "on" })).toEqual({});
+    expect(thinkingFields({})).toEqual({});
   });
 });
 
